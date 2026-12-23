@@ -1,0 +1,70 @@
+# The ebook library on the Oracle VM (sc-arm-instance-1, arm64), compose project "books".
+# Prepared 2026-12-23 at Sergio's request; NOT the live site until the switch (quantumpc repo,
+# docs/guides/books-move-to-oracle-runbook.md). The live site still runs at home from ../docker-compose.yml.
+#
+#   browser -> Cloud Run ingress (client certificate) -> VM :9444 books-edge (mTLS) -> calibre-web :8083
+#
+# calibre-web publishes NO port: the only way in is books-edge, which refuses any connection
+# without a client certificate signed by "MultitecUA books origin CA" (ssl_verify_client on).
+# Data lives outside the repo in ${BOOKS_DATA} (library/, config/, certs/), filled by
+# quantumpc's bin/qpc-books-sync-oracle. Limits are hard: the VM also runs mt-minecraft.
+name: books
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  calibre-web:
+    build: ../calibre-web
+    image: calibre-web:local
+    container_name: books-calibre-web
+    environment:
+      # the VM's ubuntu user is 1001 (the house is 1000), so files stay owned by the sync user
+      - PUID=1001
+      - PGID=1001
+      - TZ=CET
+      - DOCKER_MODS=linuxserver/mods:universal-calibre
+      - OAUTHLIB_RELAX_TOKEN_SCOPE=1
+    volumes:
+      - ${BOOKS_DATA:-/home/ubuntu/books}/config:/config
+      - ${BOOKS_DATA:-/home/ubuntu/books}/library:/books
+    networks: [books]
+    mem_limit: 1g
+    memswap_limit: 1g
+    cpus: 1
+    pids_limit: 512
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8083/login"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
+    logging: *logging
+
+  books-edge:
+    image: nginx:1.30.7-alpine
+    container_name: books-edge
+    ports:
+      - "9444:9444"
+    volumes:
+      - ./nginx/books-edge.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${BOOKS_DATA:-/home/ubuntu/books}/certs:/etc/nginx/books-certs:ro
+    networks: [books]
+    depends_on: [calibre-web]
+    mem_limit: 128m
+    cpus: 0.5
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9444 || exit 1"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+    logging: *logging
+
+networks:
+  books:
+    name: books
