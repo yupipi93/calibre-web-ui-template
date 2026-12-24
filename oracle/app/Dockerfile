@@ -28,7 +28,8 @@ RUN rm -f /etc/ImageMagick-6/policy.xml /defaults/policy.xml \
  && mkdir -p /app/calibre-web/cps/cache \
  && find / -xdev -type f -perm /6000 -exec chmod a-s {} + \
  && test -z "$(find / -xdev -type f -perm /6000 -print -quit)"
-ENV CALIBRE_DBPATH=/config HOME=/tmp TZ=CET
+# the lsio base sets S6_STAGE2_HOOK=/docker-mods; s6 never runs here, and it is blanked anyway (A1-05)
+ENV CALIBRE_DBPATH=/config HOME=/tmp TZ=CET S6_STAGE2_HOOK="" DOCKER_MODS=""
 WORKDIR /app/calibre-web
 USER 2001:2001
 ENTRYPOINT []

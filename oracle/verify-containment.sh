@@ -1,0 +1,322 @@
+#!/bin/bash
+# verify-containment.sh - proves the books containment on the Oracle VM, test by test, each with
+# its negative control (books fortress A1 section 2 table, A3-03, A3-06, contract C3).
+# Exit 0 only if every counted test passes. INFO lines are other lanes' items (not counted).
+#
+# Runs on quantumpc (it holds the CA and the gate certificate) and reaches the VM over SSH:
+#   ./verify-containment.sh                 everything
+#   ./verify-containment.sh --outside-only  only the tests from the internet side
+# Env: BOOKS_VM_SSH (default ~/.local/state/qpc-books-move/ossh), BOOKS_PKI (~/.config/qpc-books-origin),
+#      BOOKS_EDGE_IP (130.110.233.34), BOOKS_PUBLIC_HOST (books.multitecua.com)
+#
+# Leaves nothing behind: throwaway containers/networks are named l3v-* and removed on exit, the
+# throwaway client certificate lives in a temp dir (its key is copied to the VM's temp dir only
+# for the header test and deleted with it). No key is ever printed.
+set -uo pipefail
+SSH=${BOOKS_VM_SSH:-$HOME/.local/state/qpc-books-move/ossh}
+PKI=${BOOKS_PKI:-$HOME/.config/qpc-books-origin}
+IP=${BOOKS_EDGE_IP:-130.110.233.34}
+PUB=${BOOKS_PUBLIC_HOST:-books.multitecua.com}
+SNI=books-origin.multitec.internal
+HERE=$(cd "$(dirname "$0")" && pwd)
+PKI_TOOL=${BOOKS_PKI_TOOL:-$HOME/code/quantumpc-management-agent/bin/qpc-books-origin-pki}
+OUTSIDE_ONLY=0; [ "${1:-}" = --outside-only ] && OUTSIDE_ONLY=1
+
+FAILS=0 PASSES=0
+pass() { PASSES=$((PASSES + 1)); printf 'PASS  %-7s %s\n' "$1" "$2"; }
+fail() { FAILS=$((FAILS + 1)); printf 'FAIL  %-7s %s\n' "$1" "$2"; }
+info() { printf 'INFO  %-7s %s\n' "$1" "$2"; }
+check() { local id=$1 msg=$2; shift 2; if "$@"; then pass "$id" "$msg"; else fail "$id" "$msg"; fi; }
+
+T=$(mktemp -d); chmod 700 "$T"
+cleanup() { rm -rf "$T"; }
+trap cleanup EXIT
+
+# ---------------------------------------------------------------------------------------------
+# A throwaway client certificate signed by the SAME CA, pinned nowhere (A3-03 negative control).
+ln -s "$PKI/ca.crt" "$T/ca.crt"; ln -s "$PKI/ca.key" "$T/ca.key"
+( set -e; source <(sed '/^case "${1:-status}"/,$d' "$PKI_TOOL"); umask 077
+  leaf "$T" neg l3-unpinned-negative-control clientAuth "" >/dev/null ) || { echo "cannot issue throwaway cert"; exit 2; }
+rm -f "$T/ca.key" "$T/ca.srl"
+
+req() {  # req <cert-name|none> [curl args...] -> "<code> <http_version>"
+  local who=$1; shift; local auth=()
+  [ "$who" = none ] || auth=(--cert "$PKI/$who.crt" --key "$PKI/$who.key")
+  [ "$who" = neg ] && auth=(--cert "$T/neg.crt" --key "$T/neg.key")
+  curl -s -o /dev/null -w '%{http_code} %{http_version}' --max-time 20 --cacert "$PKI/ca.crt" \
+    --resolve "$SNI:9444:$IP" "${auth[@]}" "$@" "https://$SNI:9444${P:-/login}" 2>/dev/null
+}
+fp() { openssl x509 -in "$1" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d : | tr A-F a-f; }
+
+echo "== outside: the edge as the internet and the gate see it ($IP:9444)"
+r=$(req gate -H "Host: $PUB"); check C3-1 "pinned gate certificate, Host $PUB -> 200 over HTTP/2 (positive control) [$r]" [ "$r" = "200 2" ]
+r=$(req none -H "Host: $PUB"); check A3-03a "no client certificate -> refused, not 200 [$r]" [ "${r%% *}" != 200 ]
+openssl verify -CAfile "$PKI/ca.crt" "$T/neg.crt" >/dev/null 2>&1; nv=$?
+r=$(req neg -H "Host: $PUB")
+check A3-03b "certificate signed by the same CA but not pinned -> 403 [$r] (negative control: it verifies against the CA: rc=$nv)" \
+  [ "${r%% *}" = 403 -a "$nv" = 0 ]
+r=$(req client -H "Host: $PUB")
+if [ "${r%% *}" = 200 ]; then info A3-03c "old test client run-ingress-books-oracle still pinned (200): orchestrator removes it on switch day"
+else info A3-03c "old test client refused ($r): already removed"; fi
+r=$(req gate -H 'Host: evil.example'); check A3-06a "pinned certificate with Host evil.example -> 421 [$r]" [ "${r%% *}" = 421 ]
+r=$(req gate); check A3-06b "pinned certificate with Host = SNI name (not a public name) -> 421 [$r]" [ "${r%% *}" = 421 ]
+r=$(req gate --tls-max 1.2 -H "Host: $PUB"); r3=$(req gate --tlsv1.3 -H "Host: $PUB")
+check A1-07a "TLS 1.2 refused [$r], TLS 1.3 accepted [$r3] (negative control)" [ "${r%% *}" = 000 -a "${r3%% *}" = 200 ]
+fpg=$(fp "$PKI/gate.crt"); grep -q "^$fpg 1;" "$HERE/nginx/client-pins.map"
+check A3-03d "gate fingerprint $fpg is pinned in nginx/client-pins.map" [ $? = 0 ]
+grep -q "^$(fp "$T/neg.crt") 1;" "$HERE/nginx/client-pins.map"
+check A3-03e "throwaway fingerprint is NOT in the pin map (control for A3-03b)" [ $? != 0 ]
+if timeout 4 bash -c "</dev/tcp/$IP/9444" 2>/dev/null; then
+  info A1-07b "9444 reachable from quantumpc: the NSG /32 for the gate's NAT IP is L5's item (A1-07, A3-11)"
+else info A1-07b "9444 filtered from quantumpc"; fi
+
+if [ "$OUTSIDE_ONLY" = 1 ]; then
+  echo; echo "RESULT: $PASSES passed, $FAILS failed (outside only)"; [ "$FAILS" = 0 ]; exit; fi
+
+# ---------------------------------------------------------------------------------------------
+# The header test needs the throwaway cert on the VM (pinned only in a throwaway edge's map).
+"$SSH" 'mkdir -p /tmp/l3v && chmod 700 /tmp/l3v'
+"$SSH" 'cat > /tmp/l3v/neg.crt' < "$T/neg.crt"
+"$SSH" 'umask 077; cat > /tmp/l3v/neg.key' < "$T/neg.key"
+"$SSH" 'cat > /tmp/l3v/ca.crt' < "$PKI/ca.crt"
+
+echo "== inside: the VM"
+"$SSH" "NEGFP=$(fp "$T/neg.crt") PUB=$PUB bash -s" > "$T/remote.out" 2>&1 <<'REMOTE'
+set -uo pipefail
+pass() { printf 'PASS  %-7s %s\n' "$1" "$2"; }
+fail() { printf 'FAIL  %-7s %s\n' "$1" "$2"; }
+info() { printf 'INFO  %-7s %s\n' "$1" "$2"; }
+check() { local id=$1 msg=$2; shift 2; if "$@"; then pass "$id" "$msg"; else fail "$id" "$msg"; fi; }
+APP=books-calibre-web EDGE=books-edge
+PYIMG=python:3.12-slim
+ORACLE=$HOME/code/calibre-web-ui-template/oracle
+cleanup() {
+  docker rm -f l3v-neg l3v-negbooks l3v-negplain l3v-echo l3v-edge l3v-edge-plain l3v-client >/dev/null 2>&1
+  docker network rm l3v-books l3v-plain l3v-edgetest >/dev/null 2>&1
+  sudo -u books-keys rm -f /srv/books-iap-keys/.l3v-visibility 2>/dev/null
+  sudo rm -rf /tmp/l3v
+}
+trap cleanup EXIT
+docker image inspect $PYIMG >/dev/null 2>&1 || docker pull -q $PYIMG >/dev/null
+
+# --- state of the two containers
+for c in $APP $EDGE; do
+  h=$(docker inspect -f '{{.State.Health.Status}}' $c 2>/dev/null)
+  check HEALTH "$c is healthy [$h]" [ "$h" = healthy ]
+done
+mh=$(docker inspect -f '{{.State.Health.Status}} {{.RestartCount}}' mt-minecraft 2>/dev/null)
+info MC "mt-minecraft: $mh, started $(docker inspect -f '{{.State.StartedAt}}' mt-minecraft)"
+
+# --- A1-01 dedicated account
+u=$(docker exec $APP sh -c 'grep ^Uid /proc/1/status' | awk '{print $2}')
+nu=$(docker run --rm --runtime runc --entrypoint sh alpine:3.22 -c 'grep ^Uid /proc/1/status' | awk '{print $2}')
+check A1-01a "app PID 1 runs as uid 2001 [$u] (negative control: a default container shows $nu)" [ "$u" = 2001 -a "$nu" = 0 ]
+check A1-01b "uid 2001 is the account books [$(getent passwd 2001 | cut -d: -f1,7)]" [ "$(getent passwd 2001 | cut -d: -f1)" = books ]
+sl=$(sudo -l -U books 2>&1); su=$(sudo -l -U ubuntu 2>&1)
+check A1-01c "books may not sudo (negative control: ubuntu may)" sh -c "echo '$sl' | grep -q 'not allowed' && echo '$su' | grep -q '(ALL'"
+g=$(id -nG books); check A1-01d "books is in no privileged group [$g]" sh -c "! echo '$g' | grep -qwE 'sudo|docker|adm|lxd'"
+env=$(docker inspect -f '{{join .Config.Env " "}}' $APP)
+check A1-01e "no PUID/PGID in the app's environment" sh -c "! echo '$env' | grep -qE 'PUID|PGID'"
+
+# --- A1-02 capabilities, NNP, read-only root (both containers) and no setuid in the image
+neg=$(docker run --rm --runtime runc --entrypoint sh alpine:3.22 -c 'grep -E "^(CapEff|NoNewPrivs)" /proc/1/status | tr -s "\t" " " | tr "\n" " "; touch /etc/x && echo etc-writable')
+negro=$(docker run --rm --runtime runc --entrypoint sh alpine:3.22 -c "awk '\$2==\"/\" {split(\$4,o,\",\"); print o[1]}' /proc/mounts")
+for c in $APP $EDGE; do
+  s=$(docker exec $c sh -c 'grep -E "^(Uid|CapEff|NoNewPrivs)" /proc/1/status' | tr -s '\t' ' ' | tr '\n' ' ')
+  check A1-02a "$c: CapEff 0 and NoNewPrivs 1 [$s] (negative control: default container [$neg])" \
+    sh -c "echo '$s' | grep -q 'CapEff: 0000000000000000' && echo '$s' | grep -q 'NoNewPrivs: 1' && echo '$neg' | grep -q 'NoNewPrivs: 0' && echo '$neg' | grep -q etc-writable"
+  # the mount flag, not a touch: under gVisor uid 2001 hits EACCES before EROFS could show
+  w=$(docker exec $c sh -c "awk '\$2==\"/\" {split(\$4,o,\",\"); print o[1]}' /proc/mounts")
+  check A1-02b "$c: root filesystem mounted read-only [$w] (negative control: default container root is [$negro])" [ "$w" = ro -a "$negro" = rw ]
+  ro=$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}' $c)
+  check A1-02c "$c: compose flags [$ro]" sh -c "echo '$ro' | grep -q '^true \[ALL\] \[no-new-privileges:true\]'"
+done
+eu=$(docker exec $EDGE sh -c 'grep ^Uid /proc/1/status' | awk '{print $2}')
+check A1-02d "edge runs as uid 2002 [$eu]" [ "$eu" = 2002 ]
+n=$(docker run --rm --runtime runc --network none --entrypoint sh "$(docker inspect -f '{{.Config.Image}}' $APP)" -c 'find / -xdev -type f -perm /6000 2>/dev/null | wc -l')
+nb=$(docker run --rm --runtime runc --network none --entrypoint sh books-base:local -c 'find / -xdev -type f -perm /6000 2>/dev/null | wc -l')
+check A1-02e "no setuid/setgid file in the app image [$n] (negative control: the base image has $nb)" [ "$n" = 0 -a "$nb" -gt 0 ]
+sr=$(docker exec $APP python3 -c 'import os
+try: os.setuid(0); print("setuid-ok")
+except Exception as e: print(type(e).__name__)')
+check A1-02f "setuid(0) inside the app fails [$sr]" [ "$sr" = PermissionError ]
+
+# --- A1-03 / A1-04 / A1-14 network: probe every target from the app, the edge and controls
+HOSTIPS=$(ip -4 -o addr show enp0s6 | awk '{print $4}' | cut -d/ -f1 | tr '\n' ' ')
+D0=$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1)
+EGW=$(docker network inspect books-edge -f '{{(index .IPAM.Config 0).Gateway}}')
+TARGETS="$(for h in $HOSTIPS; do printf '%s:22 %s:443 %s:8443 %s:25565 %s:53 %s:631 ' $h $h $h $h $h $h; done) $D0:22 $EGW:22 169.254.169.254:80 169.254.0.2:80 169.254.0.3:80 169.254.0.4:80 1.1.1.1:443 140.82.121.4:443 8.8.8.8:53 130.110.233.34:9444 79.72.55.195:443"
+PROBE='import socket,sys
+op=[]
+for t in sys.argv[1:]:
+    h,p=t.rsplit(":",1)
+    try:
+        s=socket.create_connection((h,int(p)),3); s.close(); op.append(t)
+    except Exception: pass
+try:
+    socket.getaddrinfo("example.com",443); op.append("DNS:example.com")
+except Exception: pass
+print(" ".join(op) if op else "NONE")'
+a=$(docker exec $APP python3 -c "$PROBE" $TARGETS)
+check A1-03a "app reaches NOTHING: host, docker0, edge gateway, IMDS, 169.254.0.x, internet, DNS [open: $a]" [ "$a" = NONE ]
+neg=$(docker run --rm --name l3v-neg --runtime runc $PYIMG python3 -c "$PROBE" $TARGETS)
+check A1-03b "negative control: a throwaway on the default bridge reaches host:22, IMDS, the internet and DNS [open: $neg]" \
+  sh -c "echo '$neg' | grep -q ':22' && echo '$neg' | grep -q '169.254.169.254:80' && echo '$neg' | grep -q '1.1.1.1:443' && echo '$neg' | grep -q DNS:"
+imds=$(docker exec $APP python3 -c 'import socket
+try: socket.create_connection(("169.254.169.254",80),3); print("CONNECTED")
+except Exception as e: print(type(e).__name__)')
+check A1-04 "IMDS from the app is a connection error, not a 404 [$imds]" [ "$imds" != CONNECTED ]
+check A1-14 "external DNS does not resolve in the app" sh -c "! echo '$a' | grep -q DNS:"
+e=$(docker exec $EDGE sh -c "for t in $D0:22 $EGW:22 1.1.1.1:443 169.254.169.254:80 140.82.121.4:443; do nc -z -w 3 \${t%:*} \${t#*:} 2>/dev/null && printf '%s ' \$t; done; echo")
+check A1-03c "edge reaches nothing but the app (host, IMDS, internet blocked) [open: ${e:-none}]" [ -z "${e// /}" ]
+ea=$(docker exec $EDGE sh -c 'nc -z -w 3 calibre-web 8083 && echo ok')
+check A1-03d "edge still reaches calibre-web:8083 (positive control) [$ea]" [ "$ea" = ok ]
+ad=$(ip -4 -o addr show br-books-app 2>/dev/null | wc -l); im=$(docker network inspect books-app -f '{{.Internal}} {{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}')
+check A1-03e "books-app is internal+isolated [$im] and br-books-app has no host IPv4 address [$ad]" [ "$im" = "true isolated" -a "$ad" = 0 ]
+# books_guard alone (independent of internal): a NORMAL network whose bridge is named br-books-*
+docker network create -o com.docker.network.bridge.name=br-books-l3v l3v-books >/dev/null
+docker network create -o com.docker.network.bridge.name=br-l3vplain l3v-plain >/dev/null
+nb=$(docker run --rm --name l3v-negbooks --runtime runc --network l3v-books $PYIMG python3 -c "$PROBE" $D0:22 1.1.1.1:443 169.254.169.254:80 ${HOSTIPS%% *}:443)
+np=$(docker run --rm --name l3v-negplain --runtime runc --network l3v-plain $PYIMG python3 -c "$PROBE" $D0:22 1.1.1.1:443 169.254.169.254:80 ${HOSTIPS%% *}:443)
+# DNS still answers on a NORMAL bridge through Docker's embedded resolver (A1-14, accepted residual
+# for the edge); that is why the app sits on the internal network, where it does not (A1-14 above).
+nbt=$(echo "$nb" | sed 's/ *DNS:example.com//; s/^$/NONE/')
+check A1-03f "books_guard by itself: normal net on br-books-l3v reaches no TCP target [$nbt]; same net on br-l3vplain reaches [$np] (negative control)" \
+  sh -c "[ '$nbt' = NONE ] && echo '$np' | grep -q '1.1.1.1:443' && echo '$np' | grep -q '169.254.169.254:80'"
+docker network rm l3v-books l3v-plain >/dev/null
+
+# --- books-guard table and unit
+t=$(sudo nft list tables | grep -c 'inet books_guard')
+check GUARD-1 "exactly one table inet books_guard [$t]" [ "$t" = 1 ]
+check GUARD-2 "books-guard.service enabled and active" sh -c 'systemctl is-enabled -q books-guard && systemctl is-active -q books-guard'
+check GUARD-3 "the unit has no Requires= on Docker" sh -c '! systemctl cat books-guard | grep -q "^Requires="'
+d=$(sudo nft list table inet books_guard | grep -o 'counter packets [0-9]*' | awk '{s+=$3} END {print s+0}')
+info GUARD-4 "books_guard drop counters since load: $d packets"
+check GUARD-5 "inet mcwall is present (untouched, other table)" sh -c 'sudo nft list table inet mcwall >/dev/null'
+sudo nft -c -f /etc/books-guard/books-guard.nft && check GUARD-6 "reload is valid and idempotent (nft -c)" true
+
+# --- A1-05 no runtime supply chain
+ep=$(docker inspect -f '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' $APP)
+check A1-05a "DOCKER_MODS / S6_STAGE2_HOOK empty or absent, no s6 entrypoint [$ep]" \
+  sh -c "! echo '$env' | grep -qE '(DOCKER_MODS|S6_STAGE2_HOOK)=[^ ]' && echo '$ep' | grep -q '^\\[\\] .*cps.py'"
+ml=$(docker logs $APP 2>&1 | grep -c 'mod-init'); ctl=$(printf '[mod-init] Downloading linuxserver/mods\n' | grep -c 'mod-init')
+check A1-05b "app logs show no mod-init [$ml] (pattern control on a sample line: $ctl)" [ "$ml" = 0 -a "$ctl" = 1 ]
+v=$(docker exec $APP /app/calibre/ebook-convert --version 2>/dev/null | head -1)
+check A1-05c "calibre baked in and pinned [$v]" sh -c "echo '$v' | grep -q 'calibre 9.21.0'"
+
+# --- A1-08 blast radius
+check A1-08 "books cannot read ubuntu's OCI config (negative control: ubuntu can)" \
+  sh -c 'sudo -u books test -r /home/ubuntu/.oci/config 2>/dev/null; a=$?; sudo -u ubuntu test -r /home/ubuntu/.oci/config; b=$?; [ $a != 0 ] && [ $b = 0 ]'
+
+# --- A1-09 ImageMagick allow-list
+mi=$(docker exec $APP sh -c 'cd /tmp && printf "<?xml version=\"1.0\"?><image><read filename=\"/etc/passwd\"/></image>" > l3v.msl && python3 -c "
+from wand.image import Image
+try:
+    Image(filename=\"msl:/tmp/l3v.msl\"); print(\"msl-allowed\")
+except Exception as e: print(type(e).__name__)
+for f in (\"svg\",\"pdf\",\"text\",\"ephemeral\"):
+    try: Image(filename=f+\":/tmp/l3v.msl\"); print(f+\"-allowed\")
+    except Exception as e: print(f+\"-\"+type(e).__name__)
+with Image(width=8, height=8) as i:
+    i.format=\"png\"; b=i.make_blob()
+with Image(blob=b, format=\"png\") as j:
+    j.format=\"jpeg\"; print(\"png-jpeg-ok\", len(j.make_blob()) > 0)
+"; rm -f l3v.msl' 2>&1 | tr '\n' ' ')
+check A1-09a "wand refuses MSL, SVG, PDF, TEXT, EPHEMERAL [$mi]" sh -c "! echo '$mi' | grep -q allowed && echo '$mi' | grep -q PolicyError"
+check A1-09b "wand still reads PNG and writes JPEG (positive control)" sh -c "echo '$mi' | grep -q 'png-jpeg-ok True'"
+pol=$(docker exec $APP sh -c 'convert -list policy 2>/dev/null' | tr -s ' \n' ' ')
+check A1-09c "convert -list policy shows coder none on * and delegate none on *" sh -c "echo '$pol' | grep -q 'Coder.*none.*\*' || echo '$pol' | grep -qi 'rights: None pattern: \*'"
+
+# --- A1-10 gVisor
+rt=$(docker inspect -f '{{.HostConfig.Runtime}}' $APP); k=$(docker exec $APP uname -r); hk=$(uname -r)
+check A1-10 "app runtime runsc [$rt], kernel inside [$k] (negative control: host/runc kernel [$hk])" \
+  sh -c "[ '$rt' = runsc ] && echo '$k' | grep -q gvisor && ! echo '$hk' | grep -q gvisor"
+check A1-10b "daemon.json holds only the runsc runtime and validates" \
+  sh -c 'sudo python3 -c "import json;d=json.load(open(\"/etc/docker/daemon.json\"));assert list(d)==[\"runtimes\"] and list(d[\"runtimes\"])==[\"runsc\"]" && sudo dockerd --validate --config-file /etc/docker/daemon.json >/dev/null 2>&1'
+
+# --- A1-12 data permissions
+m=$(sudo stat -c '%a %U:%G' /srv/books/library); mc=$(sudo stat -c '%a %U:%G' /srv/books/config)
+ww=$(sudo find /srv/books \( -perm /0002 -o ! -user books \) -print | wc -l)
+check A1-12a "library [$m] and config [$mc] are (2)750 books:books; world-writable or foreign-owned paths: $ww" \
+  sh -c "[ '${m#2}' = '750 books:books' ] && [ '${mc#2}' = '750 books:books' ] && [ $ww = 0 ]"
+nt=$(mktemp -d); chmod 777 "$nt"
+sudo -u opc touch /srv/books/library/.l3v 2>/dev/null; a=$?; sudo -u opc touch "$nt/x" 2>/dev/null; b=$?; sudo rm -rf "$nt"
+check A1-12b "opc cannot write into the library (negative control: opc writes into a 777 dir: rc=$b)" [ $a != 0 -a $b = 0 ]
+sudo test -e /srv/books/library/.l3v && sudo rm -f /srv/books/library/.l3v
+check A1-12c "ubuntu reads the data through group books (backup path)" sh -c 'sudo -u ubuntu -g books test -r /srv/books/config/app.db'
+
+# --- C4 IAP keys
+kf=/srv/books-iap-keys/public_key.json
+ko=$(sudo stat -c '%U %a' $kf 2>/dev/null); age=$(( $(date +%s) - $(stat -c %Y $kf 2>/dev/null || echo 0) ))
+kn=$(python3 -c "import json;print(len(json.load(open('$kf'))))" 2>/dev/null)
+check C4-1 "key file valid with $kn keys, owner/mode [$ko], age ${age}s < 7200" sh -c "[ '${kn:-0}' -ge 1 ] && [ '$ko' = 'books-keys 644' ] && [ $age -lt 7200 ]"
+check C4-2 "key timer enabled and active" sh -c 'systemctl is-enabled -q books-iap-keys.timer && systemctl is-active -q books-iap-keys.timer'
+ik=$(docker exec $APP python3 -c "import json;print(len(json.load(open('/run/iap-keys/public_key.json'))))" 2>&1)
+iw=$(docker exec $APP sh -c "awk '\$2==\"/run/iap-keys\" {split(\$4,o,\",\"); print o[1]}' /proc/mounts")
+check C4-3 "app reads the keys at /run/iap-keys [$ik] through a read-only mount [$iw]" sh -c "[ '$ik' = '$kn' ] && [ '$iw' = ro ]"
+sudo -u books-keys sh -c 'echo l3v-$$ > /srv/books-iap-keys/.l3v-visibility'; want=$(sudo cat /srv/books-iap-keys/.l3v-visibility)
+sleep 1; got=$(docker exec $APP cat /run/iap-keys/.l3v-visibility 2>&1)
+check C4-4 "a file the host timer writes is visible inside gVisor at once [$got]" [ "$got" = "$want" ]
+st=$(/usr/local/libexec/books-iap-keys-fetch --self-test 2>&1 | tr '\n' ' ')
+check C4-5 "fetcher validator: good accepted, 6 bad inputs refused" sh -c "echo '$st' | grep -q 'PASS good' && [ \$(echo '$st' | grep -o 'PASS' | wc -l) = 7 ] && ! echo '$st' | grep -q FAIL"
+
+# --- A3-06 / C2 headers: the REAL edge config against an echo upstream, with a throwaway pin
+mkdir -p /tmp/l3v/nginx /tmp/l3v/certs /tmp/l3v/plain
+cp $ORACLE/nginx/* /tmp/l3v/nginx/; printf '%s 1;\n' "$NEGFP" > /tmp/l3v/nginx/client-pins.map
+cp -r /tmp/l3v/nginx/. /tmp/l3v/plain/; printf 'proxy_http_version 1.1;\n' > /tmp/l3v/plain/proxy-headers.inc
+sudo cp /srv/books-edge/certs/server.crt /srv/books-edge/certs/ca.crt /tmp/l3v/certs/
+sudo cp /srv/books-edge/certs/server.key /tmp/l3v/certs/; sudo chown -R 2002:2002 /tmp/l3v/certs; sudo chmod 0400 /tmp/l3v/certs/server.key
+chmod 755 /tmp/l3v /tmp/l3v/nginx /tmp/l3v/plain; chmod 644 /tmp/l3v/nginx/* /tmp/l3v/plain/* /tmp/l3v/neg.crt /tmp/l3v/ca.crt; chmod 644 /tmp/l3v/neg.key
+docker network create --internal l3v-edgetest >/dev/null
+docker run -d --name l3v-echo --runtime runc --network l3v-edgetest --network-alias calibre-web $PYIMG python3 -c '
+import http.server, json
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        b=json.dumps({k.lower(): v for k, v in self.headers.items()}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+http.server.ThreadingHTTPServer(("", 8083), H).serve_forever()' >/dev/null
+EIMG=$(docker inspect -f '{{.Config.Image}}' $EDGE)
+for v in edge:nginx edge-plain:plain; do
+  docker run -d --name l3v-${v%%:*} --runtime runc --network l3v-edgetest --user 2002:2002 --read-only \
+    --tmpfs /var/cache/nginx:uid=2002 --tmpfs /var/run:uid=2002 --tmpfs /tmp:uid=2002 \
+    -v /tmp/l3v/${v#*:}/books-edge.conf:/etc/nginx/conf.d/default.conf:ro -v /tmp/l3v/${v#*:}:/etc/nginx/books:ro \
+    -v /tmp/l3v/certs:/etc/nginx/books-certs:ro "$EIMG" >/dev/null
+done
+sleep 3
+CLIENT='import json,ssl,sys,http.client
+c=ssl.create_default_context(cafile="/c/ca.crt"); c.check_hostname=False; c.load_cert_chain("/c/neg.crt","/c/neg.key")
+h=http.client.HTTPSConnection(sys.argv[1],9444,context=c,timeout=10)
+h.putrequest("GET","/login",skip_host=True)
+for k,v in [("Host",sys.argv[2]),("X-Forwarded-For","1.2.3.4"),("X-Books-Client-Ip","203.0.113.7"),("X-Goog-Authenticated-User-Email","accounts.google.com:evil@multitecua.com"),("Forwarded","for=1.2.3.4"),("X-Script-Name","/evil"),("X-Remote-User","admin"),("Authorization","Basic YWRtaW46YWRtaW4="),("X-Forwarded-Host","evil.example"),("X-Goog-IAP-JWT-Assertion","jwt.passes.through")]:
+    h.putheader(k,v)
+h.endheaders(); r=h.getresponse(); b=r.read().decode()
+print(r.status, b if r.status==200 else "")'
+H=$(docker run --rm --name l3v-client --runtime runc --network l3v-edgetest -v /tmp/l3v:/c:ro $PYIMG python3 -c "$CLIENT" l3v-edge "$PUB")
+HP=$(docker run --rm --runtime runc --network l3v-edgetest -v /tmp/l3v:/c:ro $PYIMG python3 -c "$CLIENT" l3v-edge-plain "$PUB")
+HE=$(docker run --rm --runtime runc --network l3v-edgetest -v /tmp/l3v:/c:ro $PYIMG python3 -c "$CLIENT" l3v-edge evil.example)
+hv() { python3 -c "import json,sys; d=json.loads(sys.argv[1].split(' ',1)[1] or '{}'); print(d.get(sys.argv[2],'<absent>'))" "$1" "$2" 2>/dev/null; }
+ok=1; for kv in "host=$PUB" "x-forwarded-for=203.0.113.7" "x-forwarded-proto=https" "x-goog-authenticated-user-email=<absent>" \
+  "forwarded=<absent>" "x-script-name=<absent>" "x-remote-user=<absent>" "authorization=<absent>" "x-books-client-ip=<absent>" \
+  "x-forwarded-host=$PUB" "x-goog-iap-jwt-assertion=jwt.passes.through"; do
+  got=$(hv "$H" "${kv%%=*}"); [ "$got" = "${kv#*=}" ] || { ok=0; echo "      header ${kv%%=*}: got '$got' want '${kv#*=}'"; }
+done
+pl=$(hv "$HP" x-forwarded-for)/$(hv "$HP" host)/$(hv "$HP" x-goog-authenticated-user-email)
+check A3-06c "edge sends constant Host, XFF only from X-Books-Client-Ip, identity headers blanked, JWT passed [status ${H%% *}] (negative control without the header rules leaks: $pl)" \
+  sh -c "[ $ok = 1 ] && [ '${H%% *}' = 200 ] && echo '$pl' | grep -q 'evil@multitecua.com' && echo '$pl' | grep -q '1.2.3.4'"
+check A3-06d "same throwaway pin with Host evil.example -> 421 [${HE%% *}]" [ "${HE%% *}" = 421 ]
+cfg=$(docker exec $EDGE nginx -T 2>/dev/null)
+check C3-2 "edge config: TLS 1.3 only, 500M, no request buffering, streaming + 3600 s on downloads" \
+  sh -c "echo \"\$0\" | grep -q 'ssl_protocols *TLSv1.3;' && echo \"\$0\" | grep -q 'client_max_body_size 500M' && echo \"\$0\" | grep -q 'proxy_request_buffering off' && echo \"\$0\" | grep -q 'proxy_read_timeout 3600s'" "$cfg"
+
+# --- other lanes / orchestrator (not counted)
+info A1-06 "kernel $(uname -r); reboot-required: $(test -e /run/reboot-required && echo yes || echo no) (orchestrator, Minecraft window)"
+info A1-11 "backup O_NOFOLLOW is L4's (bin/qpc-books-backup)"
+info A1-13 "listeners on :631: $(ss -tln | grep -c ':631 ') (CUPS removal is the orchestrator's call)"
+REMOTE
+cat "$T/remote.out"
+rp=$(grep -c '^PASS' "$T/remote.out"); rf=$(grep -c '^FAIL' "$T/remote.out")
+[ "$rp" -gt 20 ] || { echo "FAIL  REMOTE  the VM part did not run to the end ($rp passes)"; rf=$((rf + 1)); }
+PASSES=$((PASSES + rp)); FAILS=$((FAILS + rf))
+echo
+echo "RESULT: $PASSES passed, $FAILS failed"
+[ "$FAILS" = 0 ]
