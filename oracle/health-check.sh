@@ -26,20 +26,20 @@ if [ "${1:-}" = --self-test ]; then
   [ $ok = 1 ]; exit
 fi
 
-# 1. the books disk (V2-01): its own file system, and its fill level
+# 1. the books disk (V2-01): its own file system, and its fill level (measured on whatever holds
+#    /srv/books, so the threshold works before the disk exists too)
+pct=$(df --output=pcent "$DATA" | tail -1 | tr -dc 0-9)
+if [ "$pct" -ge "$DISK_PCT" ]; then warn "books disk at ${pct}% (>= ${DISK_PCT}%): grow it (RUNBOOK) or clean"
+else pass "books disk at ${pct}%"; fi
 if mountpoint -q "$DATA"; then
-  pct=$(df --output=pcent "$DATA" | tail -1 | tr -dc 0-9)
   opts=$(findmnt -n -o OPTIONS "$DATA")
-  if [ "$pct" -ge "$DISK_PCT" ]; then warn "books disk at ${pct}% (>= ${DISK_PCT}%): grow it (RUNBOOK) or clean"
-  else pass "books disk at ${pct}% (own file system)"; fi
   for o in nosuid nodev noexec; do
     printf '%s' "$opts" | tr , '\n' | grep -qx $o || fail "books disk mounted without $o"
   done
 elif grep -qE "[[:space:]]${DATA}[[:space:]]" /etc/fstab; then
   fail "$DATA is in /etc/fstab but NOT mounted: the app must stay down (RUNBOOK, after a reboot)"
 else
-  pct=$(df --output=pcent "$DATA" | tail -1 | tr -dc 0-9)
-  warn "$DATA has no file system of its own yet (V2-01 pending): shares / at ${pct}%"
+  warn "$DATA has no file system of its own yet (V2-01 pending): it shares /"
 fi
 
 # 2. free space on / (Minecraft, Docker and the edge live there)
