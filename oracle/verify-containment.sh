@@ -395,9 +395,11 @@ import os,errno
 f=os.open('/w/$3',os.O_CREAT|os.O_WRONLY,0o640)
 try: os.posix_fallocate(f,0,$2*1024*1024); print('ok')
 except OSError as e: print(errno.errorcode[e.errno])" 2>&1 | tail -1; }
-f0=$(df -B1M --output=avail / | tail -1); r1=$(fa 2909 1024 big-2909); f1=$(df -B1M --output=avail / | tail -1)
-r2=$(fa 2909 10 small-2909)
-r3=$(fa 2908 1024 big-2908); f3=$(df -B1M --output=avail / | tail -1)
+# the positive control first: a refused fallocate keeps what it got (up to the quota), so every step starts empty
+r2=$(fa 2909 10 small-2909); sudo find /var/tmp/l3v-w2 -mindepth 1 -delete
+f0=$(df -B1M --output=avail / | tail -1); r1=$(fa 2909 1024 big-2909); fb=$(df -B1M --output=avail / | tail -1)
+sudo find /var/tmp/l3v-w2 -mindepth 1 -delete; f1=$(df -B1M --output=avail / | tail -1)
+r3=$(fa 2908 1024 big-2908); f3=$(df -B1M --output=avail / | tail -1); sudo find /var/tmp/l3v-w2 -mindepth 1 -delete
 sm=$(docker run --rm --runtime runsc --user 2909:2909 -v /var/tmp/l3v-w2:/w $PYIMG python3 -c "
 import os,errno
 os.makedirs('/w/many',exist_ok=True); n=0
@@ -406,8 +408,8 @@ try:
   print('ok',n)
 except OSError as e: print(errno.errorcode[e.errno],n)" 2>&1 | tail -1)
 sudo rm -rf /var/tmp/l3v-w2; sudo setquota -u 2909 0 0 0 0 /
-check W2-01b "fallocate 1 GB as a quota-limited uid in gVisor with the app's cap: [$r1], / lost $((f0 - f1)) MB (positive control: 10 MB [$r2]; negative control: an unlimited uid [$r3], / lost $((f1 - f3)) MB)" \
-  sh -c "[ '$r1' = EDQUOT ] && [ $((f0 - f1)) -le 150 ] && [ '$r2' = ok ] && [ '$r3' = ok ] && [ $((f1 - f3)) -ge 900 ]"
+check W2-01b "fallocate 1 GB as a quota-limited uid in gVisor with the app's cap: [$r1], / lost $((f0 - fb)) MB (positive control: 10 MB [$r2]; negative control: an unlimited uid [$r3], / lost $((f1 - f3)) MB)" \
+  sh -c "[ '$r1' = EDQUOT ] && [ $((f0 - fb)) -le 150 ] && [ '$r2' = ok ] && [ '$r3' = ok ] && [ $((f1 - f3)) -ge 900 ]"
 check W2-01c "many small files stop at the file limit [$sm]" sh -c "echo '$sm' | grep -q '^EDQUOT'"
 
 # start order after a reboot: what must hold, read from systemd and Docker (the reboot itself is the orchestrator's)
