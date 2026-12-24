@@ -10,8 +10,9 @@
 # only thing on both networks. Both bridges are named br-books-*, which is what the host table
 # inet books_guard drops NEW connections from.
 #
-# Switch to the fork image (lane L1) by setting ONE variable in .env:
-#   BOOKS_APP_IMAGE=<registry>/mt-books@sha256:...   (and BOOKS_APP_HEALTH_PATH=/health)
+# The app is the private fork Multitec-UA/mt-books, built on the VM (its MULTITEC.md section 5) and pinned by
+# image id in .env (see .env.example). It verifies Google's IAP signature itself and refuses to start without
+# its audience, Google's keys and its own two secret files.
 name: books
 
 x-logging: &logging
@@ -30,33 +31,39 @@ x-hardening: &hardening
 services:
   calibre-web:
     <<: *hardening
-    image: ${BOOKS_APP_IMAGE:-books-app:hardened}
+    image: ${BOOKS_APP_IMAGE:?image id of mt-books}
     container_name: books-calibre-web
     runtime: ${BOOKS_APP_RUNTIME:-runsc}
     user: "2001:2001"
-    entrypoint: []
-    command: ["python3", "/app/calibre-web/cps.py"]
-    working_dir: /app/calibre-web
+    entrypoint: ["python", "/app/cps.py", "-p", "/config/app.db", "-g", "/config/gdrive.db", "-o", "/dev/stdout"]
+    command: []
+    working_dir: /app
     environment:
       CALIBRE_DBPATH: /config
+      CACHE_DIRECTORY: /config/cache
       HOME: /tmp
+      TMPDIR: /tmp
+      CALIBRE_CONFIG_DIRECTORY: /tmp/calibre-config
       TZ: CET
-      QTWEBENGINE_CHROMIUM_FLAGS: --no-sandbox
-      # contract C5, read by the fork image only (the interim image ignores them)
-      MT_IAP_AUDIENCE: ${MT_IAP_AUDIENCE:-}
+      QTWEBENGINE_CHROMIUM_FLAGS: --no-sandbox  # only because the runtime is gVisor (D13)
+      # contract C5
+      MT_IAP_AUDIENCE: ${MT_IAP_AUDIENCE:?audience of the gate service}
       MT_IAP_KEYS: /run/iap-keys/public_key.json
       MT_ADMIN_SUBS: ${MT_ADMIN_SUBS:-}
       MT_DEFAULT_ROLE: ${MT_DEFAULT_ROLE:-326}
       MT_ACCOUNT_MAP: ${MT_ACCOUNT_MAP:-}
       MT_PUBLIC_HOST: ${MT_PUBLIC_HOST:-books.multitecua.com}
+      MT_LIBRARY_DIR: /books/
+      MT_SESSION_KEY_FILE: /run/secrets/mt-session-key
+      MT_ENCRYPTION_KEY_FILE: /run/secrets/mt-encryption-key
     tmpfs:
       - /tmp:size=512m,mode=1777
-      - /app/calibre-web/cps/cache:size=256m,uid=2001,gid=2001,mode=0750
     shm_size: 256m
     volumes:
       - ${BOOKS_DATA:-/srv/books}/config:/config
       - ${BOOKS_DATA:-/srv/books}/library:/books
       - ${BOOKS_IAP_KEYS:-/srv/books-iap-keys}:/run/iap-keys:ro
+      - ${BOOKS_SECRETS:-/srv/books-secrets}:/run/secrets:ro
     networks: [books-app]
     # 2g measured 2026-12-24: EPUB->PDF (QtWebEngine) peaks at 1315 MiB under runc and hit the old
     # 1536m ceiling under gVisor (sandbox overhead plus the guest page cache count here)
@@ -65,7 +72,7 @@ services:
     cpus: 1
     pids_limit: 256
     healthcheck:
-      test: ["CMD", "python3", "-c", "import sys,urllib.request; urllib.request.urlopen('http://127.0.0.1:8083' + sys.argv[1], timeout=8)", "${BOOKS_APP_HEALTH_PATH:-/login}"]
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8083/health', timeout=8).read()==b'ok' else 1)"]
       interval: 60s
       timeout: 10s
       retries: 3
