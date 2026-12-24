@@ -1,0 +1,211 @@
+#!/bin/bash
+# books-disk-guard - stop the books app before /srv/books can fill the VM's disk (books fortress F6, D29).
+#
+# The app has no file system of its own (the house's storage guard forbids creating one, D29), so
+# its disk is bounded twice: compose limits how fast the app may write (~25 MB/s), and this guard,
+# run every minute by books-disk-guard.timer as root, stops ONLY the app container when
+#   rule 1  DATA_DIR holds more than MAX_DATA_GB, or
+#   rule 2  ROOT_PATH has less than MIN_ROOT_FREE_GB free AND DATA_DIR grew more than MAX_GROWTH_GB
+#           in the last GROWTH_WINDOW_S seconds (so Minecraft filling the disk alone never trips it).
+# When it acts it writes STATE_DIR/STOPPED (reason, figures), which keeps the app stopped: every
+# later tick stops it again while the marker exists. It tells Sergio once. It deletes nothing.
+#
+#   books-disk-guard [--config FILE] tick       one check (the timer)
+#   books-disk-guard [--config FILE] status     figures and verdict, changes nothing; exit 3 if stopped
+#   books-disk-guard [--config FILE] clear      remove the marker (then: docker compose up -d)
+#   books-disk-guard [--config FILE] budget     worst case written before the guard acts
+#   books-disk-guard --self-test                throwaway folder, tiny limits, throwaway containers
+#
+# Numbers: /etc/books-disk-guard.conf (repo oracle/disk-guard/books-disk-guard.conf).
+set -u
+CONF=/etc/books-disk-guard.conf
+[ "${1:-}" = "--config" ] && { CONF=$2; shift 2; }
+CMD=${1:-tick}
+
+load() {
+  # shellcheck disable=SC1090
+  . "$CONF" || { echo "FAIL cannot read $CONF"; exit 2; }
+  for v in DATA_DIR CONTAINER ROOT_PATH MAX_DATA_GB MIN_ROOT_FREE_GB MAX_GROWTH_GB GROWTH_WINDOW_S STATE_DIR; do
+    [ -n "${!v:-}" ] || { echo "FAIL $CONF: $v is empty"; exit 2; }
+  done
+  MARKER=$STATE_DIR/STOPPED HIST=$STATE_DIR/history
+}
+gb2b() { awk -v g="$1" 'BEGIN{printf "%.0f", g*1e9}'; }
+b2gb() { awk -v b="$1" 'BEGIN{printf "%.3f", b/1e9}'; }
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
+
+measure() {   # sets DATA_B ROOT_FREE_B GROWTH_B
+  DATA_B=$(du -sx --block-size=1 "$DATA_DIR" 2>/dev/null | cut -f1)
+  [ -n "$DATA_B" ] || { echo "FAIL cannot measure $DATA_DIR"; exit 2; }
+  ROOT_FREE_B=$(df --output=avail -B1 "$ROOT_PATH" | tail -1 | tr -d ' ')
+  local now; now=$(date +%s)
+  mkdir -p "$STATE_DIR"
+  if [ "$CMD" = tick ]; then
+    printf '%s %s\n' "$now" "$DATA_B" >> "$HIST"
+    # keep two windows of history, enough to judge and small
+    awk -v cut=$((now - 2 * GROWTH_WINDOW_S)) '$1 >= cut' "$HIST" > "$HIST.tmp" && mv "$HIST.tmp" "$HIST"
+  fi
+  # growth = now minus the smallest size seen inside the window (catches growth after a delete)
+  local min; min=$(awk -v cut=$((now - GROWTH_WINDOW_S)) -v d="$DATA_B" 'BEGIN{m=d} $1 >= cut && $2 < m {m=$2} END{print m}' "$HIST" 2>/dev/null)
+  GROWTH_B=$(( DATA_B - ${min:-$DATA_B} ))
+}
+
+verdict() {   # sets WHY (empty = fine)
+  WHY=""
+  if [ "$DATA_B" -gt "$(gb2b "$MAX_DATA_GB")" ]; then
+    WHY="$DATA_DIR holds $(b2gb "$DATA_B") GB, over the limit of $MAX_DATA_GB GB"
+  elif [ "$ROOT_FREE_B" -lt "$(gb2b "$MIN_ROOT_FREE_GB")" ] && [ "$GROWTH_B" -gt "$(gb2b "$MAX_GROWTH_GB")" ]; then
+    WHY="only $(b2gb "$ROOT_FREE_B") GB free on $ROOT_PATH (under $MIN_ROOT_FREE_GB GB) and $DATA_DIR grew $(b2gb "$GROWTH_B") GB in the last $((GROWTH_WINDOW_S / 60)) min (over $MAX_GROWTH_GB GB)"
+  fi
+}
+
+running() { [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" = true ]; }
+
+notify() {
+  [ -n "${NOTIFY_CMD:-}" ] || return 0
+  local title=$1 body=$2
+  if [ "$(id -u)" = 0 ] && [ -n "${NOTIFY_USER:-}" ]; then
+    local home; home=$(getent passwd "$NOTIFY_USER" | cut -d: -f6)
+    setpriv --reuid "$NOTIFY_USER" --regid "$NOTIFY_USER" --init-groups env HOME="$home" \
+      "$NOTIFY_CMD" --source BOOKS --quiet warn "$title" "$body" >/dev/null 2>&1 || log "WARN notify failed"
+  else
+    "$NOTIFY_CMD" --source BOOKS --quiet warn "$title" "$body" >/dev/null 2>&1 || log "WARN notify failed"
+  fi
+}
+
+tick() {
+  load; measure
+  if [ -e "$MARKER" ]; then
+    if running; then docker stop -t 30 "$CONTAINER" >/dev/null && log "KEPT STOPPED $CONTAINER (marker $MARKER)"; fi
+    return 3
+  fi
+  verdict
+  [ -z "$WHY" ] && return 0
+  docker stop -t 30 "$CONTAINER" >/dev/null 2>&1
+  { printf 'stopped_at=%s\nreason=%s\ndata_bytes=%s\nroot_free_bytes=%s\ngrowth_bytes=%s\n' \
+      "$(date -u +%FT%TZ)" "$WHY" "$DATA_B" "$ROOT_FREE_B" "$GROWTH_B"; } > "$MARKER"
+  log "STOPPED $CONTAINER: $WHY"
+  notify "books stopped to protect the disk" \
+"The books app on the Oracle VM was stopped: $WHY. Nothing was deleted. Find what grew, then start it again on the VM with:
+sudo books-disk-guard clear && cd ~/code/calibre-web-ui-template/oracle && docker compose up -d"
+  return 3
+}
+
+status() {
+  load; measure; verdict
+  printf 'data %s GB (limit %s), free on %s %s GB (rule 2 under %s), growth in window %s GB (rule 2 over %s), %s %s\n' \
+    "$(b2gb "$DATA_B")" "$MAX_DATA_GB" "$ROOT_PATH" "$(b2gb "$ROOT_FREE_B")" "$MIN_ROOT_FREE_GB" \
+    "$(b2gb "$GROWTH_B")" "$MAX_GROWTH_GB" "$CONTAINER" "$(running && echo running || echo 'not running')"
+  if [ -e "$MARKER" ]; then echo "STOPPED by the disk guard: $(sed -n 's/^reason=//p' "$MARKER") ($(sed -n 's/^stopped_at=//p' "$MARKER"))"; return 3; fi
+  [ -n "$WHY" ] && { echo "WOULD STOP: $WHY"; return 1; }
+  echo "OK"; return 0
+}
+
+budget() {   # worst case: burst + limit x (one tick + the time a tick takes), checked against free space
+  load; measure
+  awk -v d="$DATA_B" -v f="$ROOT_FREE_B" -v max="$MAX_DATA_GB" -v minf="$MIN_ROOT_FREE_GB" \
+      -v r="${WRITE_LIMIT_MBPS:-25}" -v burst="${BURST_GB:-0.8}" -v t="${TICK_S:-60}" 'BEGIN{
+    over = burst + r*1e6*(t+30)/1e9            # GB written between two checks, plus a slow tick and the stop
+    head = max - d/1e9                         # GB left before rule 1
+    worst = head + over                        # GB the app could add in total before it is stopped
+    left = f/1e9 - worst
+    printf "rule 1: %.1f GB left before %s GB; overshoot after it at %d MB/s + %.1f GB burst: %.1f GB; worst total growth %.1f GB of %.1f GB free -> %.1f GB stay free\n", head, max, r, burst, over, worst, f/1e9, left
+    printf "rule 2: with under %s GB free, the app is stopped after at most %.1f GB more\n", minf, 1 + over
+    exit (left > 10 ? 0 : 1) }'
+}
+
+clear_marker() {
+  load
+  [ -e "$MARKER" ] || { echo "no marker: the guard is not holding $CONTAINER"; return 0; }
+  cp "$MARKER" "$STATE_DIR/STOPPED.cleared-$(date -u +%Y%m%dT%H%M%SZ)" && rm -f "$MARKER" && echo "marker cleared; start the app with docker compose up -d"
+}
+
+self_test() {
+  # Throwaway everything: a folder under /var/tmp, two containers, a stub notifier, limits in MB.
+  T=$(mktemp -d /var/tmp/books-disk-guard-test.XXXXXX); chmod 0777 "$T"
+  IMG=${SELFTEST_IMAGE:-python:3.12-slim} bad=0 a=bdg-test-writer b=bdg-test-bystander c=bdg-test-control
+  # shellcheck disable=SC2317
+  cleanup() { docker rm -f $a $b $c >/dev/null 2>&1; rm -rf "$T"; }
+  trap cleanup EXIT
+  docker rm -f $a $b $c >/dev/null 2>&1    # leftovers of an interrupted run
+  mkdir -p "$T/data" "$T/state" "$T/other"
+  printf '#!/bin/sh\necho call >> %s/notified\n' "$T" > "$T/notify"; chmod +x "$T/notify"
+  mkconf() {  # mkconf <max_gb> <min_free_gb> <growth_gb>
+    cat > "$T/conf" <<EOF
+DATA_DIR=$T/data
+CONTAINER=$a
+ROOT_PATH=$T
+MAX_DATA_GB=$1
+MIN_ROOT_FREE_GB=$2
+MAX_GROWTH_GB=$3
+GROWTH_WINDOW_S=3600
+STATE_DIR=$T/state
+NOTIFY_USER=
+NOTIFY_CMD=$T/notify
+EOF
+  }
+  ok() { echo "PASS  $*"; }
+  no() { echo "FAIL  $*"; bad=$((bad + 1)); }
+  run_tick() { "$0" --config "$T/conf" tick >/dev/null 2>&1; }
+  writer() { # writes 5 MB a second into DATA_DIR until 150 MB
+    docker run -d --name "$1" -v "$T/$2:/w" "$IMG" sh -c 'i=0; while [ $i -lt 30 ]; do dd if=/dev/zero of=/w/f$i bs=1M count=5 2>/dev/null; i=$((i+1)); sleep 1; done; sleep 600' >/dev/null
+  }
+
+  # 1. negative control: without the guard the writer goes past the limit
+  mkdir -p "$T/data-control"; writer $c data-control
+  sleep 12
+  local cb; cb=$(du -sx --block-size=1 "$T/data-control" | cut -f1)
+  [ "$cb" -gt 30000000 ] && ok "control: with no guard the write went on (${cb} bytes > 30 MB)" || no "control: writer did not write ($cb)"
+  docker rm -f $c >/dev/null 2>&1
+
+  # 2. rule 1: 30 MB limit; writer stopped, bystander untouched, one message, nothing deleted
+  mkconf 0.03 0 1000
+  writer $a data
+  docker run -d --name $b "$IMG" sleep 600 >/dev/null
+  local i=0; while [ $i -lt 20 ] && [ ! -e "$T/state/STOPPED" ]; do run_tick; sleep 1; i=$((i + 1)); done
+  [ -e "$T/state/STOPPED" ] && ok "rule 1: marker written after $i s ($(sed -n 's/^reason=//p' "$T/state/STOPPED"))" || no "rule 1: guard never acted"
+  [ "$(docker inspect -f '{{.State.Running}}' $a)" = false ] && ok "rule 1: writer container stopped" || no "rule 1: writer still running"
+  [ "$(docker inspect -f '{{.State.Running}}' $b)" = true ] && ok "rule 1: bystander container left running" || no "rule 1: bystander was touched"
+  local files; files=$(find "$T/data" -type f | wc -l)
+  [ "$files" -gt 0 ] && ok "rule 1: nothing deleted ($files files still there)" || no "rule 1: files gone"
+  [ "$(wc -l < "$T/notified" 2>/dev/null)" = 1 ] && ok "rule 1: exactly one message" || no "rule 1: messages: $(wc -l < "$T/notified" 2>/dev/null)"
+  # 3. the marker keeps it stopped, without a second message
+  docker start $a >/dev/null; run_tick
+  [ "$(docker inspect -f '{{.State.Running}}' $a)" = false ] && ok "marker: a manual start is stopped again on the next tick" || no "marker: app stayed up"
+  [ "$(wc -l < "$T/notified")" = 1 ] && ok "marker: no second message" || no "marker: repeated message"
+  "$0" --config "$T/conf" status >/dev/null; [ $? = 3 ] && ok "status: exit 3 while stopped" || no "status: wrong exit while stopped"
+  "$0" --config "$T/conf" clear >/dev/null; [ ! -e "$T/state/STOPPED" ] && ok "clear: marker removed, copy kept" || no "clear: marker still there"
+  docker rm -f $a >/dev/null
+
+  # 4. rule 2 with no growth (Minecraft's case): free space "low", data not growing -> app left alone
+  rm -f "$T/state/history" "$T/notified"
+  mkconf 1000 999999 0.01
+  docker run -d --name $a "$IMG" sleep 600 >/dev/null
+  dd if=/dev/zero of="$T/other/mc" bs=1M count=40 2>/dev/null       # something else on the disk grows
+  run_tick; sleep 1; run_tick
+  [ "$(docker inspect -f '{{.State.Running}}' $a)" = true ] && [ ! -e "$T/state/STOPPED" ] \
+    && ok "rule 2: low free space plus growth OUTSIDE the data folder leaves the app alone" || no "rule 2: reacted to growth outside the data folder"
+  # 5. rule 2 with growth of the data folder -> stopped
+  docker rm -f $a >/dev/null; mkdir -p "$T/data/r2"; writer $a data/r2
+  i=0; while [ $i -lt 20 ] && [ ! -e "$T/state/STOPPED" ]; do run_tick; sleep 1; i=$((i + 1)); done
+  [ -e "$T/state/STOPPED" ] && grep -q 'grew' "$T/state/STOPPED" && [ "$(docker inspect -f '{{.State.Running}}' $a)" = false ] \
+    && ok "rule 2: low free space plus data growth stops the app" || no "rule 2: did not act on data growth"
+  [ "$(docker inspect -f '{{.State.Running}}' $b)" = true ] && ok "rule 2: bystander still running" || no "rule 2: bystander touched"
+  # 6. under the limits nothing happens
+  docker rm -f $a >/dev/null; rm -f "$T/state/STOPPED" "$T/state/history"
+  mkconf 1000 0 1000
+  docker run -d --name $a "$IMG" sleep 600 >/dev/null; run_tick
+  [ "$(docker inspect -f '{{.State.Running}}' $a)" = true ] && ok "quiet: under every limit the app keeps running" || no "quiet: stopped without reason"
+
+  [ $bad = 0 ] && { echo "self-test: all passed"; return 0; }
+  echo "self-test: $bad failed"; return 1
+}
+
+case "$CMD" in
+  tick) tick ;;
+  status) status ;;
+  clear) clear_marker ;;
+  budget) budget ;;
+  --self-test) self_test ;;
+  *) sed -n '2,20p' "$0"; exit 2 ;;
+esac

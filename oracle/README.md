@@ -2,7 +2,7 @@
 
 Compose project `books` on the Oracle VM (arm64). Hardened per the quantumpc repo's
 `docs/plans/books-fortress/` (audit A1 section 3, decisions D12-D16, contracts C2-C4, C9, C10).
-Lane L3 built it on 2026-12-24; F2 added the edge in gVisor, the health check, the books disk and the RUNBOOK.
+Lane L3 built it on 2026-12-24; F2 added the edge in gVisor, the health check and the RUNBOOK; F6 the write limit and the disk guard.
 
 ```
 gate (Cloud Run, IAP) --mTLS--> :9444 books-edge (nginx, gVisor, uid 2002) --books-app--> mt-books app (gVisor, uid 2001, 10.89.44.10)
@@ -11,6 +11,7 @@ gate (Cloud Run, IAP) --mTLS--> :9444 books-edge (nginx, gVisor, uid 2002) --boo
 | Layer | What holds |
 |---|---|
 | Account | the app runs as `books` (2001: no shell, no sudo, not in `docker`). `ubuntu` is only in group `books`, so it can read for the backup |
+| Disk | the app writes to `/dev/sda` at most 25 MB/s; `books-disk-guard` stops only the app past 30 GB, or past 1 GB/hour growth with under 15 GB free on `/`, and keeps it stopped with a marker |
 | Box | `runtime: runsc` for both containers (gVisor, kernel `4.19.0-gvisor` inside; gVisor cannot use Docker's DNS, so the app has a fixed address and the edge an `extra_hosts` line), `cap_drop: ALL`, `no-new-privileges`, read-only root, tmpfs `/tmp` and the cache, `pids_limit` |
 | Network | the app sits only on `books-app` (`internal` + `isolated`: no route out and no host address on `br-books-app`). Host table `inet books_guard` drops every NEW connection from `br-books*` |
 | Door | TLS 1.3 only. The client certificate must be signed by the books CA **and** its SHA-1 must be in `nginx/client-pins.map` (today only the gate's), otherwise 403. Any Host other than the public names gets 421. The upstream always gets `Host: books.multitecua.com`, `X-Forwarded-For` comes only from the gate's `X-Books-Client-Ip`, and identity headers are blanked |
@@ -27,10 +28,10 @@ gate (Cloud Run, IAP) --mTLS--> :9444 books-edge (nginx, gVisor, uid 2002) --boo
 | `guard/` | `books-guard.nft` and `books-guard.service`. The unit owns one table, has no `Requires=` on Docker, and never runs `flush ruleset` |
 | `keys/` | the fetcher (`--self-test`) and its service and timer |
 | `install.sh` | the host side, idempotent. `--migrate-from DIR` runs once, `--uninstall` keeps data and accounts |
-| `health-check.sh` | runs on the VM: books disk over 85 %, under 20 GB free on `/`, IAP keys older than 3 days, guard, both containers healthy in gVisor. `--self-test`. quantumpc's `health.sh` calls it |
-| `books-disk.sh` | `check`, `migrate`, `prove-unmounted`, `grow <GB>` for the own file system of `/srv/books` (V2-01) |
-| `RUNBOOK.md` | start, stop, update, roll back, after a reboot, grow the disk |
-| `verify-containment.sh` | **the proof**: every test in A1's table plus A3-03/06, C3, C4 and the V2 limits (IPv6, swap, edge runtime, disk, start order), each with a negative control. Exit 0 = all pass. Runs on quantumpc |
+| `health-check.sh` | runs on the VM: books data over 85 % of the disk guard's limit, app stopped by the guard, under 20 GB free on `/`, IAP keys older than 3 days, guard, both containers healthy in gVisor. `--self-test`. quantumpc's `health.sh` calls it |
+| `disk-guard/` | `books-disk-guard` (tick, status, clear, budget, `--self-test`), its one config file and its every-minute timer. With the compose write limit (25 MB/s) it bounds `/srv/books`, which has no file system of its own (F6, D29) |
+| `RUNBOOK.md` | start, stop, update, roll back, after a reboot, the disk guard |
+| `verify-containment.sh` | **the proof**: every test in A1's table plus A3-03/06, C3, C4 and the V2 limits (IPv6, swap, edge runtime, write limit and disk guard, start order), each with a negative control. Exit 0 = all pass. Runs on quantumpc |
 
 ## Paths on the VM
 

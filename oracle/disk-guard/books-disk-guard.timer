@@ -1,0 +1,10 @@
+[Unit]
+Description=books: disk guard every minute (books fortress F6)
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

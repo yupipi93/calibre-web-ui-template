@@ -91,7 +91,7 @@ APP=books-calibre-web EDGE=books-edge
 PYIMG=python:3.12-slim
 ORACLE=$HOME/code/calibre-web-ui-template/oracle
 cleanup() {
-  docker rm -f l3v-neg l3v-negbooks l3v-negplain l3v-echo l3v-edge l3v-edge-plain l3v-client >/dev/null 2>&1
+  docker rm -f bdg-test-writer bdg-test-bystander bdg-test-control l3v-neg l3v-negbooks l3v-negplain l3v-echo l3v-edge l3v-edge-plain l3v-client >/dev/null 2>&1
   docker network rm l3v-books l3v-plain l3v-edgetest l3v-v6plain l3v-v6books >/dev/null 2>&1
   sudo -u books-keys rm -f /srv/books-iap-keys/.l3v-visibility 2>/dev/null
   sudo rm -rf /tmp/l3v
@@ -351,34 +351,37 @@ docker run --rm --runtime runc -v $miss/b:/x alpine:3.22 true >/dev/null 2>&1; m
 check V2-bindc "a --mount bind to a missing folder fails [rc $ma] and creates nothing [$ta] (negative control: -v creates it [rc $mb, $tb])" \
   [ $ma != 0 -a "$ta" = absent -a $mb = 0 -a "$tb" = created ]
 
-if mountpoint -q /srv/books; then
-  opts=$(findmnt -n -o OPTIONS /srv/books); size=$(( $(df --output=size -B1 /srv/books | tail -1) / 1073741824 ))
-  check V2-01a "books disk: own file system of ${size} GB, mounted [$opts]" \
-    sh -c "[ $size -ge 20 ] && [ $size -le 40 ] && echo '$opts' | grep -q nosuid && echo '$opts' | grep -q nodev && echo '$opts' | grep -q noexec"
-  rb=$(df --output=avail -B1M / | tail -1); bb=$(df --output=avail -B1M /srv/books | tail -1)
-  docker exec $APP sh -c 'dd if=/dev/zero of=/books/.l3v-disk bs=1M count=64 2>/dev/null; sync'
-  ra=$(df --output=avail -B1M / | tail -1); ba=$(df --output=avail -B1M /srv/books | tail -1)
-  docker exec $APP rm -f /books/.l3v-disk
-  check V2-01b "a 64 MB write from the app lands on the books disk [-$((bb - ba)) MB] and not on / [-$((rb - ra)) MB]" \
-    sh -c "[ $((bb - ba)) -ge 60 ] && [ $((rb - ra)) -lt 30 ]"
-  fl=$(grep -E '[[:space:]]/srv/books[[:space:]]' /etc/fstab)
-  check V2-01c "fstab entry with nofail, so a broken image never blocks the boot (Minecraft) [$fl]" sh -c "echo '$fl' | grep -q nofail"
-  # the folder UNDER the mount: seen through a read-only bind of / (the books disk hides it otherwise)
-  u=$(mktemp -d); sudo mount --bind / "$u" && sudo mount -o remount,bind,ro "$u"
-  ua=$(sudo lsattr -d "$u/srv/books" 2>/dev/null | awk '{print $1}'); un=$(sudo ls -A "$u/srv/books" 2>/dev/null | wc -l)
-  sudo umount "$u"; rmdir "$u"
-  check V2-01d "the folder under the mount is empty [$un entries] and immutable [$ua], so nothing lands there unmounted" \
-    sh -c "[ $un = 0 ] && echo '$ua' | grep -q i"
-else
-  fail V2-01 "/srv/books has no file system of its own yet: BLOCKED (creating it needs the orchestrator; RUNBOOK 'books disk')"
-fi
+# V2-01 (F6, D29): no file system of its own; a write-speed limit plus books-disk-guard bound the disk
+cg() { local id; id=$(docker inspect -f '{{.Id}}' "$1"); find /sys/fs/cgroup -maxdepth 3 -type d -name "*$id*" 2>/dev/null | head -1; }
+aio=$(cat "$(cg $APP)/io.max" 2>/dev/null | tr '\n' ' '); eio=$(cat "$(cg $EDGE)/io.max" 2>/dev/null | tr '\n' ' ')
+check V2-01a "the app's cgroup caps writes to the disk [${aio:-none}] (negative control: the edge has no cap [${eio:-none}])" \
+  sh -c "echo '$aio' | grep -q 'wbps=26214400' && ! echo '$eio' | grep -q 'wbps=[0-9]'"
+bps=$(docker inspect -f '{{range .HostConfig.BlkioDeviceWriteBps}}{{.Path}}:{{.Rate}}{{end}}' $APP)
+wr() { docker run --rm --runtime runsc $1 -v /var/tmp/l3v-wr:/w $PYIMG sh -c 'dd if=/dev/zero of=/w/f bs=1M count=100 conv=fsync 2>&1 | tail -1' | grep -o '[0-9.]* [MG]B/s'; }
+sudo install -d -m 0777 /var/tmp/l3v-wr
+wl=$(wr "--device-write-bps ${bps%%:*}:${bps##*:}"); wn=$(wr ""); sudo rm -rf /var/tmp/l3v-wr
+check V2-01b "a gVisor container with the app's limit [$bps] writes at [$wl] (negative control: without it [$wn])" \
+  sh -c "echo '$wl' | awk '{exit !(\$2==\"MB/s\" && \$1 <= 30)}' && echo '$wn' | awk '{exit !(\$2==\"GB/s\" || \$1 > 60)}'"
+gl=$(systemctl show -p ExecMainExitTimestampMonotonic --value books-disk-guard.service); up=$(awk '{printf "%d", $1*1e6}' /proc/uptime)
+check V2-01c "books-disk-guard.timer enabled and active, last tick $(( (up - ${gl:-0}) / 1000000 )) s ago, installed config = repo config" \
+  sh -c "systemctl is-enabled -q books-disk-guard.timer && systemctl is-active -q books-disk-guard.timer && [ $(( (up - ${gl:-0}) / 1000000 )) -lt 180 ] && cmp -s /etc/books-disk-guard.conf $ORACLE/disk-guard/books-disk-guard.conf && cmp -s /usr/local/sbin/books-disk-guard $ORACLE/disk-guard/books-disk-guard"
+gs=$(/usr/local/sbin/books-disk-guard status 2>&1 | tr '\n' ' '); gsr=$(/usr/local/sbin/books-disk-guard status >/dev/null 2>&1; echo $?)
+check V2-01d "the guard is not holding the app [$gs]" [ "$gsr" = 0 ]
+gb=$(/usr/local/sbin/books-disk-guard budget 2>&1 | tr '\n' ' ')
+check V2-01e "worst case before the guard acts stays far below the free space [$gb]" /usr/local/sbin/books-disk-guard budget
+st=$(/usr/local/sbin/books-disk-guard --self-test 2>&1); stl=$(echo "$st" | tail -1)
+check V2-01f "guard self-test: throwaway writer stopped, bystander left alone, marker holds, Minecraft-like growth ignored, write goes on with no guard [$stl]" \
+  sh -c "echo '$stl' | grep -q 'all passed' && echo '$st' | grep -q '^PASS  control'"
+sed 's/^  tick) tick ;;/  tick) : ;;/' /usr/local/sbin/books-disk-guard > /tmp/l3v/bdg-broken; chmod +x /tmp/l3v/bdg-broken
+sn=$(/tmp/l3v/bdg-broken --self-test 2>&1 | tail -1)
+check V2-01g "negative control: the same self-test against a guard that never acts fails [$sn]" sh -c "echo '$sn' | grep -q 'failed' && ! echo '$sn' | grep -q 'all passed'"
 
 # start order after a reboot: what must hold, read from systemd and Docker (the reboot itself is the orchestrator's)
 da=$(systemctl show docker.service -p After --value)
 check BOOT-1 "docker.service starts after books-guard.service [$(echo "$da" | tr ' ' '\n' | grep -c books-guard)] (negative control: not after books-iap-keys.service [$(echo "$da" | tr ' ' '\n' | grep -c books-iap-keys)])" \
   sh -c "echo '$da' | tr ' ' '\n' | grep -qx books-guard.service && ! echo '$da' | tr ' ' '\n' | grep -qx books-iap-keys.service"
-check BOOT-2 "books-guard and the key timer are enabled for boot; the keys file lives on disk, not in /run" \
-  sh -c 'systemctl is-enabled -q books-guard.service && systemctl is-enabled -q books-iap-keys.timer && [ "$(df --output=target /srv/books-iap-keys | tail -1)" != /run ]'
+check BOOT-2 "books-guard, the key timer and the disk guard are enabled for boot; the keys file lives on disk, not in /run" \
+  sh -c 'systemctl is-enabled -q books-guard.service && systemctl is-enabled -q books-iap-keys.timer && systemctl is-enabled -q books-disk-guard.timer && [ "$(df --output=target /srv/books-iap-keys | tail -1)" != /run ]'
 rp=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' $APP $EDGE | tr '\n' ' ')
 nid=$(docker create alpine:3.22 true); nrp=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' $nid); docker rm $nid >/dev/null
 check BOOT-3 "both containers come back by themselves [$rp] (negative control: a plain container would not [$nrp])" \

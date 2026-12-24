@@ -79,6 +79,14 @@ services:
     memswap_limit: ${BOOKS_APP_MEM:-2g}
     cpus: 1
     pids_limit: 256
+    # F6/D29: /srv/books has no file system of its own, so the app's writes to the disk are slowed
+    # down here and books-disk-guard (host timer, every minute) stops the app past its limits.
+    # Measured 2026-12-24 under gVisor: fsync writes 26 MB/s, buffered writes ~0.8 GB burst then
+    # 21-25 MB/s. A 458 MB upload is ~18 s of disk time.
+    blkio_config:
+      device_write_bps:
+        - path: ${BOOKS_DISK_DEVICE:-/dev/sda}
+          rate: ${BOOKS_APP_WRITE_BPS:-25mb}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8083/health', timeout=8).read()==b'ok' else 1)"]
       interval: 60s

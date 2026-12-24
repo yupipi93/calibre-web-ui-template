@@ -53,56 +53,55 @@ The edge image is pinned by digest in `docker-compose.yml`. Change it there, com
 ## After a reboot
 
 What comes back by itself, in this order:
-1. the books disk, from `/etc/fstab` (`nofail`, so a broken image never stops the boot);
-2. `books-guard.service`, the nft table (before `docker.service`);
-3. Docker, then both containers (`unless-stopped`) on their networks with the pinned bridge names;
-4. `books-iap-keys.timer`, a minute after boot. The keys file lives on disk, so the app starts with the last good keys.
+1. `books-guard.service`, the nft table (before `docker.service`);
+2. Docker, then both containers (`unless-stopped`) on their networks with the pinned bridge names;
+3. `books-iap-keys.timer` and `books-disk-guard.timer`, a minute after boot. The keys file lives on disk,
+   so the app starts with the last good keys. The guard's marker lives on disk too: if the guard had
+   stopped the app before the reboot, its first tick stops it again.
 
 Check:
 
 ```bash
-findmnt /srv/books                  # must show the image, with nosuid,nodev,noexec
 sudo nft list table inet books_guard | head -3
+systemctl list-timers books-disk-guard.timer books-iap-keys.timer --no-pager
 ./health-check.sh
 ```
 
-**If `/srv/books` is not mounted**, the app does not start: its data folders do not exist, and Docker
-never creates them (`create_host_path: false`). The empty mount point underneath is immutable, so
-nothing can be written there either. Fix the mount (`sudo mount /srv/books`, read `journalctl -b -u
-srv-books.mount`), then run `docker compose up -d`. If the image is damaged: stop, keep the image file,
-and run `sudo e2fsck -n /var/lib/books/books.img` first (`-n` only reads). The last copy of the data
-is the nightly backup in the shared drive.
+## Books disk: write limit and guard
 
-## Books disk
+`/srv/books` has no file system of its own (D29: the house never creates file systems). Its size is
+bounded twice instead:
 
-`/srv/books` gets a file system of its own: one sparse, fixed-size image file, `/var/lib/books/books.img`,
-mounted `nosuid,nodev,noexec`. A full library then cannot fill `/`, where Minecraft and Docker live (V2-01).
+- **Slowed down:** compose caps the app's writes to `/dev/sda` at 25 MB/s (`blkio_config`,
+  `BOOKS_APP_WRITE_BPS`). Measured under gVisor: fsync writes 26 MB/s; buffered writes get about 0.8 GB
+  into memory first, then 21-25 MB/s. A 458 MB upload costs about 18 s of disk time.
+- **Stopped:** `books-disk-guard.timer` runs `/usr/local/sbin/books-disk-guard tick` every minute as root.
+  It stops **only** `books-calibre-web` when `/srv/books` holds more than 30 GB, or when `/` has less than
+  15 GB free **and** `/srv/books` grew more than 1 GB in the last hour (Minecraft growing alone never
+  trips it). It writes `/var/lib/books-disk-guard/STOPPED` with the reason, sends Sergio one Telegram
+  message, and deletes nothing. While the marker exists, every tick stops the app again.
 
-**Creating it (once).** The empty ext4 file system in the image is the one step `books-disk.sh` never
-takes, because the house's storage guard keeps file-system creation for the orchestrator or Sergio.
-That step:
-
-```bash
-sudo install -d -m 0700 /var/lib/books
-sudo truncate -s 30G /var/lib/books/books.img      # sparse: uses only what is written
-sudo mkfs.ext4 -L books -m 0 /var/lib/books/books.img
-```
-
-After that, everything else is scripted:
+The numbers live in one file, `disk-guard/books-disk-guard.conf` (installed to `/etc/books-disk-guard.conf`
+by `./install.sh`). Change them there, commit, pull, run `./install.sh`.
 
 ```bash
-./books-disk.sh check               # READY migrate, with the space check
-./books-disk.sh migrate             # stops the app, copies, compares every file by hash, swaps, starts
-./books-disk.sh prove-unmounted     # the app refuses to start, and writes nothing, without the disk
+books-disk-guard status             # figures and verdict; exit 3 while it holds the app
+books-disk-guard budget             # worst case written before it acts, against the free space
+books-disk-guard --self-test        # throwaway folder and containers, tiny limits; never the real disk
 ```
 
-The old folder stays as `/srv/books.pre-disk-<stamp>`. Delete it only after its comparison (every table
-of `app.db`, every file by hash).
+**When the guard stopped the app** (`health-check.sh` FAILs, `qpc-books-check-oracle` says so):
 
-**Grow it**, when `health-check.sh` warns at 85 %: `./books-disk.sh grow 40` (stops the app, enlarges
-the image and the file system offline, then starts it). It refuses if `/` would fall below 20 GB free.
-Because the image is sparse, `/` must keep enough room for what the library will really use. That is
-why the health check also warns below 20 GB free on `/`.
+```bash
+books-disk-guard status                              # why
+sudo du -xh --max-depth=2 /srv/books | sort -h | tail  # what grew
+# fix the cause (a runaway upload, a conversion loop); delete nothing in a hurry, app.db first (top of this file)
+sudo books-disk-guard clear && docker compose up -d   # the marker is kept as STOPPED.cleared-<time>
+```
+
+**Growing the limit:** raise `MAX_DATA_GB` in the config only while `books-disk-guard budget` still
+passes (it requires more than 10 GB to stay free on `/` in the worst case). If `/` itself is short,
+the VM's boot volume has to grow first; that is an OCI change for Sergio, not this runbook.
 
 ## Client certificates
 

@@ -1,0 +1,16 @@
+[Unit]
+Description=books: stop the app when /srv/books grows too far (books fortress F6, D29)
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/books-disk-guard tick
+Nice=10
+IOSchedulingClass=idle
+ProtectSystem=full
+ReadWritePaths=/var/lib/books-disk-guard
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+TimeoutStartSec=120
