@@ -1,20 +1,56 @@
-# books on the Oracle VM
+# books on the Oracle VM: contained
 
-Compose project `books`: `calibre-web` (no published port, 1 GB, 1 CPU) behind `books-edge`
-(nginx, `:9444`, mTLS with the CA "MultitecUA books origin CA"). Prepared 2026-12-23; the live
-site stays at home (`../docker-compose.yml`) until Sergio picks the switch day.
+Compose project `books` on the Oracle VM (arm64). Hardened per the quantumpc repo's
+`docs/plans/books-fortress/` (audit A1 section 3, decisions D12-D16, contracts C2-C4, C9, C10).
+Lane L3 built it on 2026-12-24.
 
-| Path on the VM | What |
+```
+gate (Cloud Run, IAP) --mTLS--> :9444 books-edge (nginx, uid 2002) --books-app--> calibre-web (gVisor, uid 2001)
+```
+
+| Layer | What holds |
 |---|---|
-| `~/code/calibre-web-ui-template/oracle/` | this folder (git clone) |
-| `/home/ubuntu/books/library` | copy of the library, filled by quantumpc `bin/qpc-books-sync-oracle` |
-| `/home/ubuntu/books/config` | `app.db` + `.key`, same tool |
-| `/home/ubuntu/books/certs` | `server.crt`, `server.key` (0600), `ca.crt` (`bin/qpc-books-origin-pki`) |
+| Account | the app runs as `books` (2001: no shell, no sudo, not in `docker`). `ubuntu` is only in group `books`, so it can read for the backup |
+| Box | `runtime: runsc` (gVisor, kernel `4.19.0-gvisor` inside), `cap_drop: ALL`, `no-new-privileges`, read-only root, tmpfs `/tmp` and the cache, `pids_limit` |
+| Network | the app sits only on `books-app` (`internal` + `isolated`: no route out and no host address on `br-books-app`). Host table `inet books_guard` drops every NEW connection from `br-books*` |
+| Door | TLS 1.3 only. The client certificate must be signed by the books CA **and** its SHA-1 must be in `nginx/client-pins.map`, otherwise 403. Any Host other than the public names gets 421. The upstream always gets `Host: books.multitecua.com`, `X-Forwarded-For` comes only from the gate's `X-Books-Client-Ip`, and identity headers are blanked |
+| Supply chain | `books-app:hardened` has calibre baked in at build time from the mod pinned by digest. Nothing downloads at start. The ImageMagick policy is an allow-list and setuid bits are stripped |
+| IAP keys | `books-iap-keys.timer` runs hourly as `books-keys` (2003) and fetches Google's keys into `/srv/books-iap-keys/public_key.json`, after validating them. The app gets them read-only at `/run/iap-keys` |
+
+## Files
+
+| Path | What |
+|---|---|
+| `docker-compose.yml` | the two services and the two networks. **`BOOKS_APP_IMAGE`** in `.env` switches to the fork image (lane L1, then also `BOOKS_APP_HEALTH_PATH=/health`) |
+| `app/` | `Dockerfile`, `policy.xml`, and `build.sh`, which builds on the VM with every `FROM` pinned by digest |
+| `nginx/` | `books-edge.conf`, `client-pins.map` (the allow-list), `proxy-headers.inc` |
+| `guard/` | `books-guard.nft` and `books-guard.service`. The unit owns one table, has no `Requires=` on Docker, and never runs `flush ruleset` |
+| `keys/` | the fetcher (`--self-test`) and its service and timer |
+| `install.sh` | the host side, idempotent. `--migrate-from DIR` runs once, `--uninstall` keeps data and accounts |
+| `verify-containment.sh` | **the proof**: every test in A1's table plus A3-03/06, C3 and C4, each with a negative control. Exit 0 = all pass. Runs on quantumpc |
+
+## Paths on the VM
+
+| Path | Owner, mode | What |
+|---|---|---|
+| `/srv/books/library`, `/srv/books/config` | `books:books` 2750, files 0640 | the library, `app.db` and `.key` |
+| `/srv/books-edge/certs` | `root:books-edge` 0750, `server.key` 0640 | the edge's server pair and the CA |
+| `/srv/books-iap-keys` | `books-keys` 0755 | `public_key.json` |
+| `/etc/books-guard/books-guard.nft` | root | the table |
+| `/etc/docker/daemon.json` | root | **only** `runtimes.runsc`. Running the shim by name lost `docker logs` and exit codes on Docker 29.9.2, so this file was the fallback (validated, then reloaded, never restarted) |
+
+## Operate
 
 ```bash
 cd ~/code/calibre-web-ui-template/oracle
-docker compose config -q && docker compose build && docker compose up -d
+app/build.sh                        # after a change to the image (niced)
+./install.sh                        # idempotent; prints CHANGED lines only for what it changed
+docker compose config -q && docker compose up -d
+# from quantumpc:
+./verify-containment.sh             # exit 0 or it is not contained
 ```
 
-Everything else (backups, checks, the switch) is in the quantumpc repo:
-`docs/guides/books-move-to-oracle-runbook.md`.
+- **Never restart Docker** (Minecraft runs here, and `live-restore` is off). Use `systemctl reload docker` after `dockerd --validate`.
+- **Rotating a client certificate:** add the new fingerprint to `client-pins.map`, commit, pull on the VM, run `docker compose up -d books-edge` (the edge reads the map at start). Then roll the gate and remove the old line.
+- **Without gVisor:** set `BOOKS_APP_RUNTIME=runc` in `.env`. `verify-containment.sh` then fails A1-10, as it should.
+- The nightly backup (`~/books/bin/oracle.env`) reads `/srv/books` through group `books`.

@@ -58,8 +58,10 @@ services:
       - ${BOOKS_DATA:-/srv/books}/library:/books
       - ${BOOKS_IAP_KEYS:-/srv/books-iap-keys}:/run/iap-keys:ro
     networks: [books-app]
-    mem_limit: ${BOOKS_APP_MEM:-1536m}
-    memswap_limit: ${BOOKS_APP_MEM:-1536m}
+    # 2g measured 2026-12-24: EPUB->PDF (QtWebEngine) peaks at 1315 MiB under runc and hit the old
+    # 1536m ceiling under gVisor (sandbox overhead plus the guest page cache count here)
+    mem_limit: ${BOOKS_APP_MEM:-2g}
+    memswap_limit: ${BOOKS_APP_MEM:-2g}
     cpus: 1
     pids_limit: 256
     healthcheck:
