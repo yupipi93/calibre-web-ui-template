@@ -1,0 +1,10 @@
+# SHA-1 fingerprints ($ssl_client_fingerprint) of the ONLY client certificates books-edge accepts
+# (A3-03, D9). The CA check stays as well; a certificate signed by the CA but missing here gets 403.
+# Rotation: add the next one, roll the gate, then remove the old line (commit each step).
+# Generate: openssl x509 -in <cert> -noout -fingerprint -sha1 | cut -d= -f2 | tr -d : | tr A-F a-f
+#
+# mt-books-gate (CN mt-books-gate, issued 2026-12-24, lane L3) - the gate in multitecweb
+71948f191fa1778f6e4b5e2aedc10999f78747cc 1;
+# run-ingress-books-oracle (CN run-ingress-books-oracle, 2026-12-23) - the OLD test client in
+# yupipi93. Kept until the orchestrator removes it on switch day (A3-01, A3-03).
+80cef114e4022a25c0df4bea9137ea7b09fa39cc 1;

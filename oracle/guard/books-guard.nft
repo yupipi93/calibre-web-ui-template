@@ -1,0 +1,21 @@
+# books-guard (books fortress A1 3.3, D14): owns ONE table, inet books_guard. The second barrier
+# behind the books-app network being internal+isolated: no NEW connection that arrives from a
+# books bridge (br-books-app, br-books-edge, any br-books*) may reach the host or leave it.
+# Replies to inbound 9444 pass as established. Idempotent: the create+delete pair makes a reload
+# replace the table atomically. NEVER `flush ruleset`, never nftables.service, never inet mcwall.
+# Note: br_netfilter is not loaded on the VM, so traffic between two containers on the SAME
+# bridge never reaches these hooks; do not write a rule that relies on it.
+table inet books_guard {}
+delete table inet books_guard
+table inet books_guard {
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname "br-books*" ct state established,related accept
+        iifname "br-books*" counter drop comment "no new connection may leave a books network"
+    }
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname "br-books*" ct state established,related accept
+        iifname "br-books*" counter drop comment "books networks never reach host services"
+    }
+}

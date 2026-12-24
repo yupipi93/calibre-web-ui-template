@@ -1,0 +1,17 @@
+[Unit]
+Description=books guard (nftables table inet books_guard only)
+Documentation=https://github.com/yupipi93/calibre-web-ui-template/tree/main/oracle
+# Ordering only, never Requires=: if this unit fails, Docker (and Minecraft) must still come up.
+# Same shape as mcwall.service; the two tables judge disjoint interfaces (enp0s6 vs br-books*).
+After=network-pre.target
+Before=network.target docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/books-guard/books-guard.nft
+ExecReload=/usr/sbin/nft -f /etc/books-guard/books-guard.nft
+ExecStop=-/usr/sbin/nft delete table inet books_guard
+
+[Install]
+WantedBy=multi-user.target

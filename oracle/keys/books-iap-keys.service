@@ -1,0 +1,27 @@
+[Unit]
+Description=books: fetch Google IAP public keys for the app (contract C4, D15)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=books-keys
+Group=books-keys
+ExecStart=/usr/local/libexec/books-iap-keys-fetch --dir /srv/books-iap-keys
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/books-iap-keys
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+UMask=0022
+TimeoutStartSec=60

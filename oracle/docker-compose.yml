@@ -1,13 +1,17 @@
 # The ebook library on the Oracle VM (sc-arm-instance-1, arm64), compose project "books".
-# Prepared 2026-12-23 at Sergio's request; NOT the live site until the switch (quantumpc repo,
-# docs/guides/books-move-to-oracle-runbook.md). The live site still runs at home from ../docker-compose.yml.
+# Contained per books fortress A1 section 3 and DECISIONS D12-D16 (quantumpc repo,
+# docs/plans/books-fortress/). Host side (accounts, nft table, key timer, gVisor) is ./install.sh;
+# the proof is ./verify-containment.sh.
 #
-#   browser -> Cloud Run ingress (client certificate) -> VM :9444 books-edge (mTLS) -> calibre-web :8083
+#   gate (Cloud Run, IAP) -> VM :9444 books-edge (mTLS, pinned client certs) -> calibre-web :8083
 #
-# calibre-web publishes NO port: the only way in is books-edge, which refuses any connection
-# without a client certificate signed by "MultitecUA books origin CA" (ssl_verify_client on).
-# Data lives outside the repo in ${BOOKS_DATA} (library/, config/, certs/), filled by
-# quantumpc's bin/qpc-books-sync-oracle. Limits are hard: the VM also runs mt-minecraft.
+# calibre-web lives ONLY on books-app: internal + isolated (no route anywhere, no host address
+# on the bridge), under gVisor, uid 2001, no capabilities, read-only root. books-edge is the
+# only thing on both networks. Both bridges are named br-books-*, which is what the host table
+# inet books_guard drops NEW connections from.
+#
+# Switch to the fork image (lane L1) by setting ONE variable in .env:
+#   BOOKS_APP_IMAGE=<registry>/mt-books@sha256:...   (and BOOKS_APP_HEALTH_PATH=/health)
 name: books
 
 x-logging: &logging
@@ -16,55 +20,90 @@ x-logging: &logging
     max-size: "10m"
     max-file: "3"
 
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging: *logging
+
 services:
   calibre-web:
-    build: ../calibre-web
-    image: calibre-web:local
+    <<: *hardening
+    image: ${BOOKS_APP_IMAGE:-books-app:hardened}
     container_name: books-calibre-web
+    runtime: ${BOOKS_APP_RUNTIME:-runsc}
+    user: "2001:2001"
+    entrypoint: []
+    command: ["python3", "/app/calibre-web/cps.py"]
+    working_dir: /app/calibre-web
     environment:
-      # the VM's ubuntu user is 1001 (the house is 1000), so files stay owned by the sync user
-      - PUID=1001
-      - PGID=1001
-      - TZ=CET
-      - DOCKER_MODS=linuxserver/mods:universal-calibre
-      - OAUTHLIB_RELAX_TOKEN_SCOPE=1
+      CALIBRE_DBPATH: /config
+      HOME: /tmp
+      TZ: CET
+      QTWEBENGINE_CHROMIUM_FLAGS: --no-sandbox
+      # contract C5, read by the fork image only (the interim image ignores them)
+      MT_IAP_AUDIENCE: ${MT_IAP_AUDIENCE:-}
+      MT_IAP_KEYS: /run/iap-keys/public_key.json
+      MT_ADMIN_SUBS: ${MT_ADMIN_SUBS:-}
+      MT_DEFAULT_ROLE: ${MT_DEFAULT_ROLE:-326}
+      MT_ACCOUNT_MAP: ${MT_ACCOUNT_MAP:-}
+      MT_PUBLIC_HOST: ${MT_PUBLIC_HOST:-books.multitecua.com}
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+      - /app/calibre-web/cps/cache:size=256m,uid=2001,gid=2001,mode=0750
+    shm_size: 256m
     volumes:
-      - ${BOOKS_DATA:-/home/ubuntu/books}/config:/config
-      - ${BOOKS_DATA:-/home/ubuntu/books}/library:/books
-    networks: [books]
-    mem_limit: 1g
-    memswap_limit: 1g
+      - ${BOOKS_DATA:-/srv/books}/config:/config
+      - ${BOOKS_DATA:-/srv/books}/library:/books
+      - ${BOOKS_IAP_KEYS:-/srv/books-iap-keys}:/run/iap-keys:ro
+    networks: [books-app]
+    mem_limit: ${BOOKS_APP_MEM:-1536m}
+    memswap_limit: ${BOOKS_APP_MEM:-1536m}
     cpus: 1
-    pids_limit: 512
-    restart: unless-stopped
+    pids_limit: 256
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8083/login"]
+      test: ["CMD", "python3", "-c", "import sys,urllib.request; urllib.request.urlopen('http://127.0.0.1:8083' + sys.argv[1], timeout=8)", "${BOOKS_APP_HEALTH_PATH:-/login}"]
       interval: 60s
       timeout: 10s
       retries: 3
-      start_period: 180s
-    logging: *logging
+      start_period: 120s
 
   books-edge:
-    image: nginx:1.30.7-alpine
+    <<: *hardening
+    image: nginx:1.30.7-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3
     container_name: books-edge
+    user: "2002:2002"
+    tmpfs:
+      - /var/cache/nginx:size=64m,uid=2002,gid=2002,mode=0700
+      - /var/run:size=1m,uid=2002,gid=2002,mode=0755
+      - /tmp:size=64m,uid=2002,gid=2002,mode=0700
     ports:
       - "9444:9444"
     volumes:
       - ./nginx/books-edge.conf:/etc/nginx/conf.d/default.conf:ro
-      - ${BOOKS_DATA:-/home/ubuntu/books}/certs:/etc/nginx/books-certs:ro
-    networks: [books]
+      - ./nginx:/etc/nginx/books:ro
+      - ${BOOKS_EDGE_CERTS:-/srv/books-edge/certs}:/etc/nginx/books-certs:ro
+    networks: [books-edge, books-app]
     depends_on: [calibre-web]
     mem_limit: 128m
+    memswap_limit: 128m
     cpus: 0.5
-    restart: unless-stopped
+    pids_limit: 128
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 9444 || exit 1"]
       interval: 60s
       timeout: 5s
       retries: 3
-    logging: *logging
 
 networks:
-  books:
-    name: books
+  books-app:
+    name: books-app
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-books-app
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  books-edge:
+    name: books-edge
+    driver_opts:
+      com.docker.network.bridge.name: br-books-edge

@@ -1,0 +1,104 @@
+#!/usr/bin/python3 -I
+"""books-iap-keys-fetch: Google's IAP public keys for the books app (contract C4, D15).
+
+The app has no network, so this host timer, under its own unprivileged account `books-keys`,
+fetches https://www.gstatic.com/iap/verify/public_key ({kid: PEM}) every hour and replaces
+<dir>/public_key.json atomically, ONLY if every entry is a real EC P-256 public key. On any
+failure the previous file stays, and the exit code is non-zero (the unit shows failed).
+
+  books-iap-keys-fetch [--dir /srv/books-iap-keys]
+  books-iap-keys-fetch --self-test      validator on good and bad inputs (negative controls)
+"""
+import json, os, re, subprocess, sys, tempfile, urllib.request
+
+URL = "https://www.gstatic.com/iap/verify/public_key"
+KID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+PEM = re.compile(r"^-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]{80,400}\n-----END PUBLIC KEY-----\n?$")
+
+
+def valid_key(pem: str) -> bool:
+    if not PEM.match(pem):
+        return False
+    r = subprocess.run(["openssl", "pkey", "-pubin", "-noout", "-text"], input=pem.encode(),
+                       capture_output=True, timeout=10)
+    out = r.stdout.decode(errors="replace")
+    return r.returncode == 0 and "prime256v1" in out
+
+
+def validate(raw: bytes) -> dict:
+    if len(raw) > 64 * 1024:
+        raise ValueError("response too large")
+    data = json.loads(raw)
+    if not isinstance(data, dict) or not 1 <= len(data) <= 20:
+        raise ValueError("not an object of 1..20 keys")
+    for kid, pem in data.items():
+        if not isinstance(kid, str) or not KID.match(kid):
+            raise ValueError("bad kid")
+        if not isinstance(pem, str) or not valid_key(pem):
+            raise ValueError(f"kid {kid}: not an EC P-256 public key")
+    return data
+
+
+def fetch(dest: str) -> None:
+    req = urllib.request.Request(URL, headers={"User-Agent": "books-iap-keys-fetch"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        if r.status != 200:
+            raise ValueError(f"HTTP {r.status}")
+        raw = r.read(64 * 1024 + 1)
+    data = validate(raw)
+    st = os.lstat(dest)
+    if not os.path.isdir(dest) or os.path.islink(dest) or st.st_uid != os.getuid():
+        raise ValueError(f"{dest} is not my own directory")
+    fd, tmp = tempfile.mkstemp(dir=dest, prefix=".public_key.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(dest, "public_key.json"))
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    print(f"ok {len(data)} keys: {' '.join(sorted(data))}")
+
+
+def self_test() -> int:
+    k = subprocess.run("openssl ecparam -name prime256v1 -genkey -noout | openssl pkey -pubout",
+                       shell=True, capture_output=True, check=True).stdout.decode()
+    rsa = subprocess.run("openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:1024 2>/dev/null"
+                         " | openssl pkey -pubout", shell=True, capture_output=True, check=True).stdout.decode()
+    good = json.dumps({"kid-1": k}).encode()
+    bad = {
+        "empty object": b"{}",
+        "not json": b"<html>",
+        "rsa key": json.dumps({"kid-1": rsa}).encode(),
+        "truncated pem": json.dumps({"kid-1": k[:60]}).encode(),
+        "bad kid": json.dumps({"../x": k}).encode(),
+        "array": json.dumps([k]).encode(),
+    }
+    rc = 0
+    try:
+        validate(good)
+        print("PASS good input accepted")
+    except Exception as e:
+        print(f"FAIL good input refused: {e}"); rc = 1
+    for name, raw in bad.items():
+        try:
+            validate(raw)
+            print(f"FAIL {name} accepted"); rc = 1
+        except Exception:
+            print(f"PASS {name} refused")
+    return rc
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        sys.exit(self_test())
+    d = sys.argv[sys.argv.index("--dir") + 1] if "--dir" in sys.argv else "/srv/books-iap-keys"
+    try:
+        fetch(d)
+    except Exception as e:
+        print(f"FAIL {e}; previous file kept", file=sys.stderr)
+        sys.exit(1)
