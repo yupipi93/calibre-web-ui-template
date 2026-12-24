@@ -2,18 +2,18 @@
 
 Compose project `books` on the Oracle VM (arm64). Hardened per the quantumpc repo's
 `docs/plans/books-fortress/` (audit A1 section 3, decisions D12-D16, contracts C2-C4, C9, C10).
-Lane L3 built it on 2026-12-24.
+Lane L3 built it on 2026-12-24; F2 added the edge in gVisor, the health check, the books disk and the RUNBOOK.
 
 ```
-gate (Cloud Run, IAP) --mTLS--> :9444 books-edge (nginx, uid 2002) --books-app--> calibre-web (gVisor, uid 2001)
+gate (Cloud Run, IAP) --mTLS--> :9444 books-edge (nginx, gVisor, uid 2002) --books-app--> mt-books app (gVisor, uid 2001, 10.89.44.10)
 ```
 
 | Layer | What holds |
 |---|---|
 | Account | the app runs as `books` (2001: no shell, no sudo, not in `docker`). `ubuntu` is only in group `books`, so it can read for the backup |
-| Box | `runtime: runsc` (gVisor, kernel `4.19.0-gvisor` inside), `cap_drop: ALL`, `no-new-privileges`, read-only root, tmpfs `/tmp` and the cache, `pids_limit` |
+| Box | `runtime: runsc` for both containers (gVisor, kernel `4.19.0-gvisor` inside; gVisor cannot use Docker's DNS, so the app has a fixed address and the edge an `extra_hosts` line), `cap_drop: ALL`, `no-new-privileges`, read-only root, tmpfs `/tmp` and the cache, `pids_limit` |
 | Network | the app sits only on `books-app` (`internal` + `isolated`: no route out and no host address on `br-books-app`). Host table `inet books_guard` drops every NEW connection from `br-books*` |
-| Door | TLS 1.3 only. The client certificate must be signed by the books CA **and** its SHA-1 must be in `nginx/client-pins.map`, otherwise 403. Any Host other than the public names gets 421. The upstream always gets `Host: books.multitecua.com`, `X-Forwarded-For` comes only from the gate's `X-Books-Client-Ip`, and identity headers are blanked |
+| Door | TLS 1.3 only. The client certificate must be signed by the books CA **and** its SHA-1 must be in `nginx/client-pins.map` (today only the gate's), otherwise 403. Any Host other than the public names gets 421. The upstream always gets `Host: books.multitecua.com`, `X-Forwarded-For` comes only from the gate's `X-Books-Client-Ip`, and identity headers are blanked |
 | Supply chain | `books-app:hardened` has calibre baked in at build time from the mod pinned by digest. Nothing downloads at start. The ImageMagick policy is an allow-list and setuid bits are stripped |
 | IAP keys | `books-iap-keys.timer` runs hourly as `books-keys` (2003) and fetches Google's keys into `/srv/books-iap-keys/public_key.json`, after validating them. The app gets them read-only at `/run/iap-keys` |
 
@@ -27,7 +27,10 @@ gate (Cloud Run, IAP) --mTLS--> :9444 books-edge (nginx, uid 2002) --books-app--
 | `guard/` | `books-guard.nft` and `books-guard.service`. The unit owns one table, has no `Requires=` on Docker, and never runs `flush ruleset` |
 | `keys/` | the fetcher (`--self-test`) and its service and timer |
 | `install.sh` | the host side, idempotent. `--migrate-from DIR` runs once, `--uninstall` keeps data and accounts |
-| `verify-containment.sh` | **the proof**: every test in A1's table plus A3-03/06, C3 and C4, each with a negative control. Exit 0 = all pass. Runs on quantumpc |
+| `health-check.sh` | runs on the VM: books disk over 85 %, under 20 GB free on `/`, IAP keys older than 3 days, guard, both containers healthy in gVisor. `--self-test`. quantumpc's `health.sh` calls it |
+| `books-disk.sh` | `check`, `migrate`, `prove-unmounted`, `grow <GB>` for the own file system of `/srv/books` (V2-01) |
+| `RUNBOOK.md` | start, stop, update, roll back, after a reboot, grow the disk |
+| `verify-containment.sh` | **the proof**: every test in A1's table plus A3-03/06, C3, C4 and the V2 limits (IPv6, swap, edge runtime, disk, start order), each with a negative control. Exit 0 = all pass. Runs on quantumpc |
 
 ## Paths on the VM
 
@@ -40,6 +43,8 @@ gate (Cloud Run, IAP) --mTLS--> :9444 books-edge (nginx, uid 2002) --books-app--
 | `/etc/docker/daemon.json` | root | **only** `runtimes.runsc`. Running the shim by name lost `docker logs` and exit codes on Docker 29.9.2, so this file was the fallback (validated, then reloaded, never restarted) |
 
 ## Operate
+
+Day-to-day steps are in [RUNBOOK.md](RUNBOOK.md).
 
 ```bash
 cd ~/code/calibre-web-ui-template/oracle
