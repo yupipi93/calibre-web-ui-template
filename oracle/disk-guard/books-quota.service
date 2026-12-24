@@ -1,0 +1,18 @@
+[Unit]
+Description=books: ext4 user quota for the books account on / (books fortress F7, W2-01)
+# After the root is mounted; NOT before docker.service, so a slow or failed run never delays
+# Docker or Minecraft. A failure leaves the root exactly as it was (no fstab change), and the
+# health check warns.
+After=local-fs.target
+ConditionPathExists=/etc/books-disk-guard.conf
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/books-quota apply
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

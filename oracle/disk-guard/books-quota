@@ -1,0 +1,92 @@
+#!/bin/bash
+# books-quota - a hard disk quota for the books account on the VM's existing root (books fortress F7, W2-01).
+#
+# fallocate(2) jumps over the compose write cap (W2-01), so the books account (uid 2001) gets an ext4
+# USER quota on the mounted root: a hard block limit and a file limit. Nothing is created, resized or
+# unmounted, and /etc/fstab is never touched: the journalled quota options are added with a live
+# remount (measured: no read-only moment), quotacheck runs with -m (stays read-write), then quotaon.
+# None of it persists across a reboot by itself, so books-quota.service runs `apply` after every boot;
+# if it fails, the VM is exactly as before and the health check warns.
+# Proven 2026-12-24 on a copy of /boot (runs/F7): through gVisor and runc, fallocate, write, many
+# small files and filling holes all get EDQUOT at the limit; another uid is not limited. The gVisor
+# sandbox and gofer have no CAP_SYS_RESOURCE and run in their own user namespace, so they cannot
+# ignore the quota, and the files they write are owned by 2001 on the host.
+#
+#   books-quota [--config FILE] [--mount M] apply    idempotent: options, quotacheck, quotaon, limits
+#   books-quota [--config FILE] [--mount M] status   on/off, limits and use of the uid; exit 1 if not enforced
+#   books-quota [--config FILE] [--mount M] off      quotaoff (the remount options stay; harmless)
+#
+# Numbers: QUOTA_* in /etc/books-disk-guard.conf (the one configuration file, F6).
+set -u
+CONF=/etc/books-disk-guard.conf MOUNT=""
+while [ $# -gt 1 ]; do
+  case "$1" in
+    --config) CONF=$2; shift 2 ;;
+    --mount) MOUNT=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
+CMD=${1:-status}
+# shellcheck disable=SC1090
+. "$CONF" || { echo "FAIL cannot read $CONF"; exit 2; }
+MOUNT=${MOUNT:-${QUOTA_MOUNT:-/}}
+UID_Q=${QUOTA_UID:?QUOTA_UID missing in $CONF}
+HARD_KB=$(awk -v g="${QUOTA_BLOCK_GB:?}" 'BEGIN{printf "%.0f", g*1e9/1024}')
+FILES=${QUOTA_FILES:?}
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
+
+SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo -n"
+qline() {  # "used_kb hard_kb used_files hard_files" for the uid, from repquota (numeric, every uid)
+  $SUDO repquota -vun "$MOUNT" 2>/dev/null | awk -v u="#$UID_Q" '$1 == u {
+    # columns: name flags used soft hard [grace] files soft hard [grace]; grace only past a soft limit (none set)
+    print $3, $5, $6, $8; exit }'
+}
+enforced() {  # quota on for MOUNT and the uid's limits as configured
+  $SUDO quotaon -pu "$MOUNT" 2>/dev/null | grep -q ' is on' || return 1
+  local l; l=$(qline | awk '{print $2, $4}')
+  [ "$l" = "$HARD_KB $FILES" ]
+}
+
+apply() {
+  [ "$(id -u)" = 0 ] || { echo "FAIL apply needs root"; exit 2; }
+  findmnt -no FSTYPE "$MOUNT" | grep -qx ext4 || { echo "FAIL $MOUNT is not ext4"; exit 1; }
+  if enforced; then log "OK already enforced on $MOUNT"; return 0; fi
+  modprobe quota_v2 2>/dev/null || true
+  local opts; opts=$(findmnt -no OPTIONS "$MOUNT")
+  if ! printf '%s' "$opts" | tr , '\n' | grep -qx 'usrjquota=aquota.user'; then
+    # -o remount with only the quota options; util-linux keeps every other option of the mount
+    mount -o remount,usrjquota=aquota.user,jqfmt=vfsv1 "$MOUNT" || { log "FAIL remount with quota options"; exit 1; }
+    log "remounted $MOUNT with usrjquota=aquota.user,jqfmt=vfsv1 (still $(findmnt -no OPTIONS "$MOUNT" | cut -d, -f1))"
+  fi
+  findmnt -no OPTIONS "$MOUNT" | tr , '\n' | grep -qx rw || { log "FAIL $MOUNT is not read-write"; exit 1; }
+  # delayed allocation: blocks not yet on disk are missed by quotacheck, so flush first
+  sync -f "$MOUNT"
+  if quotaon -pu "$MOUNT" 2>/dev/null | grep -q ' is on'; then :; else
+    local c=-um; [ -s "$MOUNT/aquota.user" ] || c=-cum
+    local t0; t0=$(date +%s)
+    nice -n 19 ionice -c3 quotacheck $c "$MOUNT" || { log "FAIL quotacheck $c $MOUNT"; exit 1; }
+    log "quotacheck $c $MOUNT took $(( $(date +%s) - t0 )) s"
+    quotaon -u "$MOUNT" || { log "FAIL quotaon"; exit 1; }
+  fi
+  setquota -u "$UID_Q" 0 "$HARD_KB" 0 "$FILES" "$MOUNT" || { log "FAIL setquota"; exit 1; }
+  enforced || { log "FAIL limits not as configured after setquota"; exit 1; }
+  log "OK uid $UID_Q on $MOUNT: hard ${QUOTA_BLOCK_GB} GB ($HARD_KB KiB), $FILES files"
+}
+
+status() {
+  local on=off; $SUDO quotaon -pu "$MOUNT" 2>/dev/null | grep -q ' is on' && on=on
+  local line; line=$(qline)
+  # shellcheck disable=SC2086
+  set -- $line
+  printf 'quota %s on %s; uid %s uses %s GB of %s GB hard, %s of %s files\n' "$on" "$MOUNT" "$UID_Q" \
+    "$(awk -v k="${1:-0}" 'BEGIN{printf "%.3f", k*1024/1e9}')" "$(awk -v k="${2:-0}" 'BEGIN{printf "%.1f", k*1024/1e9}')" \
+    "${3:-?}" "${4:-0}"
+  enforced
+}
+
+case "$CMD" in
+  apply) apply ;;
+  status) status ;;
+  off) quotaoff -u "$MOUNT" && log "quota off on $MOUNT" ;;
+  *) sed -n '2,20p' "$0"; exit 2 ;;
+esac

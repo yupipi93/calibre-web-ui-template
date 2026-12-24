@@ -58,37 +58,57 @@ What comes back by itself, in this order:
 3. `books-iap-keys.timer` and `books-disk-guard.timer`, a minute after boot. The keys file lives on disk,
    so the app starts with the last good keys. The guard's marker lives on disk too: if the guard had
    stopped the app before the reboot, its first tick stops it again.
+4. `books-quota.service` after the root is mounted (not before Docker, so it never delays Minecraft):
+   remount with the quota options, `quotacheck -m`, `quotaon`, the limits.
 
 Check:
 
 ```bash
 sudo nft list table inet books_guard | head -3
 systemctl list-timers books-disk-guard.timer books-iap-keys.timer --no-pager
+books-quota status
 ./health-check.sh
 ```
 
-## Books disk: write limit and guard
+## Books disk: quota, write limit and guard
 
-`/srv/books` has no file system of its own (D29: the house never creates file systems). Its size is
-bounded twice instead:
+`/srv/books` has no file system of its own (D29: the house never creates file systems). Three things
+bound it:
 
-- **Slowed down:** compose caps the app's writes to `/dev/sda` at 25 MB/s (`blkio_config`,
-  `BOOKS_APP_WRITE_BPS`). Measured under gVisor: fsync writes 26 MB/s; buffered writes get about 0.8 GB
-  into memory first, then 21-25 MB/s. A 458 MB upload costs about 18 s of disk time.
-- **Stopped:** `books-disk-guard.timer` runs `/usr/local/sbin/books-disk-guard tick` every minute as root.
-  It stops **only** `books-calibre-web` when `/srv/books` holds more than 30 GB, or when `/` has less than
-  15 GB free **and** `/srv/books` grew more than 1 GB in the last hour (Minecraft growing alone never
-  trips it). It writes `/var/lib/books-disk-guard/STOPPED` with the reason, sends Sergio one Telegram
-  message, and deletes nothing. While the marker exists, every tick stops the app again.
+- **First line, a hard wall (F7, W2-01):** an ext4 **user quota** for the books account (uid 2001) on
+  the root: 30 GB and 200,000 files. `fallocate`, writes, many small files and holes filled later all
+  get `EDQUOT` past it, through gVisor too (the sandbox has no `CAP_SYS_RESOURCE` and files it writes
+  belong to 2001). It is switched on by a live remount (`usrjquota=aquota.user,jqfmt=vfsv1`, no
+  read-only moment), `quotacheck -m` and `quotaon`: measured 3.5 s on the VM, 2 s of it the check.
+  **`/etc/fstab` is not touched**, so after a reboot the root comes up without quotas and
+  `books-quota.service` applies them again; if it fails, the VM is exactly as before and
+  `health-check.sh` warns.
+- **Slowed down:** compose caps the app's writes to `/dev/sda` at 25 MB/s (`blkio_config`). It does not
+  stop `fallocate` (W2-01); the quota does.
+- **Watched and stopped:** `books-disk-guard.timer` (every minute) sends one warning when `/srv/books`
+  passes 22 GB, and stops **only** `books-calibre-web` past 28 GB, or with under 15 GB free on `/` and
+  more than 1 GB growth in the hour. Marker `/var/lib/books-disk-guard/STOPPED`, one message, deletes
+  nothing.
 
-The numbers live in one file, `disk-guard/books-disk-guard.conf` (installed to `/etc/books-disk-guard.conf`
-by `./install.sh`). Change them there, commit, pull, run `./install.sh`.
+Every number lives in `disk-guard/books-disk-guard.conf` (installed to `/etc/books-disk-guard.conf`
+by `./install.sh`). Change it there, commit, pull, run `./install.sh`.
 
 ```bash
-books-disk-guard status             # figures and verdict; exit 3 while it holds the app
-books-disk-guard budget             # worst case written before it acts, against the free space
+books-quota status                  # quota on, use and limits of uid 2001; exit 1 if not enforced
+sudo books-disk-guard budget        # worst case: an instant fill to the quota, against the free space
+books-disk-guard status             # the guard's figures and verdict; exit 3 while it holds the app
 books-disk-guard --self-test        # throwaway folder and containers, tiny limits; never the real disk
 ```
+
+**Quota not enforced** (health check WARN, e.g. after a reboot where the unit failed):
+
+```bash
+journalctl -u books-quota -b --no-pager | tail
+sudo systemctl restart books-quota && books-quota status
+```
+
+It never needs `/` read-only or a reboot. To switch it off: `sudo books-quota off` (the remount
+options stay until the next boot and do nothing on their own).
 
 **When the guard stopped the app** (`health-check.sh` FAILs, `qpc-books-check-oracle` says so):
 
@@ -99,8 +119,9 @@ sudo du -xh --max-depth=2 /srv/books | sort -h | tail  # what grew
 sudo books-disk-guard clear && docker compose up -d   # the marker is kept as STOPPED.cleared-<time>
 ```
 
-**Growing the limit:** raise `MAX_DATA_GB` in the config only while `books-disk-guard budget` still
-passes (it requires more than 10 GB to stay free on `/` in the worst case). If `/` itself is short,
+**Growing the limit:** raise `QUOTA_BLOCK_GB` (and `WARN_DATA_GB`, `MAX_DATA_GB` below it) only while
+`sudo books-disk-guard budget` still passes: an instant fill to the quota must leave more than 10 GB free
+on `/`. Then `./install.sh` (it re-applies the limits). If `/` itself is short,
 the VM's boot volume has to grow first; that is an OCI change for Sergio, not this runbook.
 
 ## Client certificates

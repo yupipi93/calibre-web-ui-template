@@ -2,7 +2,7 @@
 # install.sh - host side of the books containment on the Oracle VM (books fortress A1 3, D12-D16).
 # Run ON THE VM as `ubuntu` (uses sudo). Idempotent: a second run changes nothing.
 #
-#   ./install.sh                              accounts, dirs, perms, books-guard, key timer, disk guard, gVisor
+#   ./install.sh                              accounts, dirs, perms, books-guard, key timer, disk guard, quota, gVisor
 #   ./install.sh --migrate-from ~/books       also MOVE library/, config/ (same disk, `mv`) and certs/
 #                                             into /srv (refuses while books-calibre-web runs)
 #   ./install.sh --no-gvisor                  skip gVisor (compose then needs BOOKS_APP_RUNTIME=runc)
@@ -49,14 +49,16 @@ account() {  # account <name> <uid>: system user + group of the same id, no shel
 }
 
 uninstall() {
-  for u in books-disk-guard.timer books-disk-guard.service books-iap-keys.timer books-iap-keys.service books-guard.service; do
+  [ -x /usr/local/sbin/books-quota ] && { sudo /usr/local/sbin/books-quota off >/dev/null 2>&1 && changed "quota off on /"; }
+  for u in books-quota.service books-disk-guard.timer books-disk-guard.service books-iap-keys.timer books-iap-keys.service books-guard.service; do
     if systemctl cat "$u" >/dev/null 2>&1; then sudo systemctl disable --now "$u" 2>/dev/null || true; changed "stopped $u"; fi
   done
   sudo nft list table inet books_guard >/dev/null 2>&1 && { sudo nft delete table inet books_guard; changed "table inet books_guard deleted"; }
   for f in /etc/systemd/system/books-iap-keys.timer /etc/systemd/system/books-iap-keys.service \
            /etc/systemd/system/books-guard.service /usr/local/libexec/books-iap-keys-fetch \
            /etc/books-guard/books-guard.nft /etc/systemd/system/books-disk-guard.service \
-           /etc/systemd/system/books-disk-guard.timer /usr/local/sbin/books-disk-guard /etc/books-disk-guard.conf; do
+           /etc/systemd/system/books-disk-guard.timer /usr/local/sbin/books-disk-guard /etc/books-disk-guard.conf \
+           /etc/systemd/system/books-quota.service /usr/local/sbin/books-quota; do
     sudo test -e "$f" && { sudo rm -f "$f"; changed "removed $f"; }
   done
   sudo rmdir /etc/books-guard 2>/dev/null || true
@@ -138,10 +140,19 @@ install_file "$HERE/disk-guard/books-disk-guard" /usr/local/sbin/books-disk-guar
 install_file "$HERE/disk-guard/books-disk-guard.conf" /etc/books-disk-guard.conf 644 && d=1
 install_file "$HERE/disk-guard/books-disk-guard.service" /etc/systemd/system/books-disk-guard.service 644 && d=1
 install_file "$HERE/disk-guard/books-disk-guard.timer" /etc/systemd/system/books-disk-guard.timer 644 && d=1
+# --- 5c. quota for the books account (F7, W2-01): the hard wall the write cap is not
+dpkg-query -W -f '${Status}' quota 2>/dev/null | grep -q 'install ok installed' \
+  || { sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends quota >/dev/null; changed "package quota installed"; }
+install_file "$HERE/disk-guard/books-quota" /usr/local/sbin/books-quota 755 && d=1
+install_file "$HERE/disk-guard/books-quota.service" /etc/systemd/system/books-quota.service 644 && d=1
 sudo install -d -m 0755 -o root -g root /var/lib/books-disk-guard
 [ "$d" = 0 ] || sudo systemctl daemon-reload
 systemctl is-enabled -q books-disk-guard.timer || { sudo systemctl enable -q books-disk-guard.timer; changed "disk guard timer enabled"; }
 systemctl is-active -q books-disk-guard.timer || { sudo systemctl start books-disk-guard.timer; changed "disk guard timer started"; }
+systemctl is-enabled -q books-quota.service || { sudo systemctl enable -q books-quota.service; changed "quota unit enabled"; }
+if ! systemctl is-active -q books-quota.service || ! sudo /usr/local/sbin/books-quota status >/dev/null 2>&1; then
+  sudo systemctl restart books-quota.service && changed "quota applied" || say "WARN books-quota apply failed: journalctl -u books-quota (the root is unchanged)"
+fi
 
 # --- 6. gVisor (A1 3.4, D13, D16)
 if [ "$GVISOR" = 1 ]; then

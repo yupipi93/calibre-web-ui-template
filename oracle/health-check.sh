@@ -5,10 +5,10 @@
 #   ./health-check.sh              the checks
 #   ./health-check.sh --self-test  proves each WARN fires: reruns with every threshold forced to trip
 #
-# Thresholds (env): BOOKS_HC_DISK_PCT=85 (books data, % of the disk guard's limit), BOOKS_HC_ROOT_GB=20 (free on /),
+# Thresholds (env): BOOKS_HC_WARN_GB (default WARN_DATA_GB of /etc/books-disk-guard.conf, 22), BOOKS_HC_ROOT_GB=20 (free on /),
 #                   BOOKS_HC_KEYS_DAYS=3 (age of Google's IAP keys file)
 set -uo pipefail
-DISK_PCT=${BOOKS_HC_DISK_PCT:-85}; ROOT_GB=${BOOKS_HC_ROOT_GB:-20}; KEYS_DAYS=${BOOKS_HC_KEYS_DAYS:-3}
+WARN_GB_ENV=${BOOKS_HC_WARN_GB:-}; ROOT_GB=${BOOKS_HC_ROOT_GB:-20}; KEYS_DAYS=${BOOKS_HC_KEYS_DAYS:-3}
 DATA=/srv/books KEYS=/srv/books-iap-keys/public_key.json
 rc=0
 pass() { echo "PASS  books: $*"; }
@@ -16,7 +16,7 @@ warn() { echo "WARN  books: $*"; [ $rc -lt 1 ] && rc=1; }
 fail() { echo "FAIL  books: $*"; rc=2; }
 
 if [ "${1:-}" = --self-test ]; then
-  out=$(BOOKS_HC_DISK_PCT=0 BOOKS_HC_ROOT_GB=100000 BOOKS_HC_KEYS_DAYS=0 "$0" 2>&1); r=$?
+  out=$(BOOKS_HC_WARN_GB=0 BOOKS_HC_ROOT_GB=100000 BOOKS_HC_KEYS_DAYS=0 "$0" 2>&1); r=$?
   ok=1
   for want in "books data at" "free on /" "IAP keys are"; do
     printf '%s\n' "$out" | grep -q "^WARN .*$want" || { echo "FAIL self-test: no WARN for '$want' with the threshold forced"; ok=0; }
@@ -26,18 +26,18 @@ if [ "${1:-}" = --self-test ]; then
   [ $ok = 1 ]; exit
 fi
 
-# 1. the books data and its guard (F6, D29): no file system of its own; books-disk-guard stops the
-#    app past MAX_DATA_GB (/etc/books-disk-guard.conf). WARN at DISK_PCT % of that limit.
-GUARD=/usr/local/sbin/books-disk-guard GCONF=/etc/books-disk-guard.conf
+# 1. the books data: the quota (first line, F7) and books-disk-guard (second line, F6). WARN above
+#    WARN_DATA_GB, so the app cannot sit quietly on the quota's headroom (W2-01).
+GUARD=/usr/local/sbin/books-disk-guard GCONF=/etc/books-disk-guard.conf QUOTA=/usr/local/sbin/books-quota
 if [ -x "$GUARD" ] && [ -r "$GCONF" ]; then
   # shellcheck disable=SC1090
-  max_gb=$(. "$GCONF"; echo "$MAX_DATA_GB")
+  warn_gb=${WARN_GB_ENV:-$(. "$GCONF"; echo "${WARN_DATA_GB:-22}")}
   # shellcheck disable=SC1090
   marker=$(. "$GCONF"; echo "$STATE_DIR/STOPPED")
   data_b=$(du -sx --block-size=1 "$DATA" 2>/dev/null | cut -f1)
-  pct=$(awk -v d="${data_b:-0}" -v m="$max_gb" 'BEGIN{printf "%d", d/(m*1e9)*100}')
-  if [ "$pct" -ge "$DISK_PCT" ]; then warn "books data at ${pct}% of the guard's ${max_gb} GB (>= ${DISK_PCT}%): find what grew before the guard stops the app"
-  else pass "books data at ${pct}% of the guard's ${max_gb} GB"; fi
+  data_gb=$(awk -v d="${data_b:-0}" 'BEGIN{printf "%.1f", d/1e9}')
+  if awk -v d="${data_b:-0}" -v w="$warn_gb" 'BEGIN{exit !(d > w*1e9)}'; then warn "books data at ${data_gb} GB, over the warning line of ${warn_gb} GB: find what grew"
+  else pass "books data at ${data_gb} GB (warning line ${warn_gb} GB)"; fi
   if [ -e "$marker" ]; then
     fail "the app is STOPPED by the disk guard: $(sed -n 's/^reason=//p' "$marker"). Start again: sudo books-disk-guard clear && docker compose up -d"
   fi
@@ -47,6 +47,10 @@ if [ -x "$GUARD" ] && [ -r "$GCONF" ]; then
     if [ "${last:-0}" -gt 0 ] && [ $(( (now - last) / 1000000 )) -lt 300 ]; then pass "disk guard ran $(( (now - last) / 1000000 )) s ago"
     else warn "disk guard timer active but no run in the last 5 min"; fi
   else fail "books-disk-guard.timer is not active: nothing stops the app from filling the disk"; fi
+  if [ -x "$QUOTA" ] && qs=$("$QUOTA" status 2>&1); then pass "$qs"
+  else warn "quota for the books account NOT enforced (${qs:-books-quota missing}): fallocate can fill / (W2-01); sudo systemctl restart books-quota, journalctl -u books-quota"; fi
+  if bg=$(sudo -n "$GUARD" budget 2>&1); then pass "worst case: $bg"
+  else warn "worst case leaves under 10 GB free on /: $bg"; fi
 else
   fail "books-disk-guard is not installed (install.sh)"
 fi

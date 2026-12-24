@@ -94,7 +94,8 @@ cleanup() {
   docker rm -f bdg-test-writer bdg-test-bystander bdg-test-control l3v-neg l3v-negbooks l3v-negplain l3v-echo l3v-edge l3v-edge-plain l3v-client >/dev/null 2>&1
   docker network rm l3v-books l3v-plain l3v-edgetest l3v-v6plain l3v-v6books >/dev/null 2>&1
   sudo -u books-keys rm -f /srv/books-iap-keys/.l3v-visibility 2>/dev/null
-  sudo rm -rf /tmp/l3v
+  sudo rm -rf /tmp/l3v /var/tmp/l3v-w2
+  sudo setquota -u 2909 0 0 0 0 / 2>/dev/null
 }
 trap cleanup EXIT
 docker image inspect $PYIMG >/dev/null 2>&1 || docker pull -q $PYIMG >/dev/null
@@ -369,14 +370,45 @@ check V2-01c "books-disk-guard.timer enabled and active, last tick $(( (up - ${g
   sh -c "systemctl is-enabled -q books-disk-guard.timer && systemctl is-active -q books-disk-guard.timer && [ $(( (up - ${gl:-0}) / 1000000 )) -lt 180 ] && cmp -s /etc/books-disk-guard.conf $ORACLE/disk-guard/books-disk-guard.conf && cmp -s /usr/local/sbin/books-disk-guard $ORACLE/disk-guard/books-disk-guard"
 gs=$(/usr/local/sbin/books-disk-guard status 2>&1 | tr '\n' ' '); gsr=$(/usr/local/sbin/books-disk-guard status >/dev/null 2>&1; echo $?)
 check V2-01d "the guard is not holding the app [$gs]" [ "$gsr" = 0 ]
-gb=$(/usr/local/sbin/books-disk-guard budget 2>&1 | tr '\n' ' ')
-check V2-01e "worst case before the guard acts stays far below the free space [$gb]" /usr/local/sbin/books-disk-guard budget
+gb=$(sudo -n /usr/local/sbin/books-disk-guard budget 2>&1 | tr '\n' ' ')
+check V2-01e "worst case (an instant fill to the quota) leaves more than 10 GB free on / [$gb]" sudo -n /usr/local/sbin/books-disk-guard budget
 st=$(/usr/local/sbin/books-disk-guard --self-test 2>&1); stl=$(echo "$st" | tail -1)
 check V2-01f "guard self-test: throwaway writer stopped, bystander left alone, marker holds, Minecraft-like growth ignored, write goes on with no guard [$stl]" \
   sh -c "echo '$stl' | grep -q 'all passed' && echo '$st' | grep -q '^PASS  control'"
 sed 's/^  tick) tick ;;/  tick) : ;;/' /usr/local/sbin/books-disk-guard > /tmp/l3v/bdg-broken; chmod +x /tmp/l3v/bdg-broken
 sn=$(/tmp/l3v/bdg-broken --self-test 2>&1 | tail -1)
 check V2-01g "negative control: the same self-test against a guard that never acts fails [$sn]" sh -c "echo '$sn' | grep -q 'failed' && ! echo '$sn' | grep -q 'all passed'"
+
+# W2-01 (F7): fallocate jumps over the write cap, so the books account has an ext4 user quota on /
+qs=$(/usr/local/sbin/books-quota status 2>&1); qr=$?
+sed 's/^QUOTA_BLOCK_GB=.*/QUOTA_BLOCK_GB=31/' /etc/books-disk-guard.conf > /tmp/l3v/bq-wrong.conf
+/usr/local/sbin/books-quota --config /tmp/l3v/bq-wrong.conf status >/dev/null 2>&1; qn=$?
+check W2-01a "quota enforced for uid 2001 on / as configured, unit enabled for boot [$qs] (negative control: status against other numbers fails [rc $qn])" \
+  sh -c "[ $qr = 0 ] && [ $qn != 0 ] && systemctl is-enabled -q books-quota.service"
+# the attack itself, on the real root: throwaway uid 2909 with a 100 MB / 100-file quota, gVisor, the app's write cap
+sudo install -d -m 0777 /var/tmp/l3v-w2
+sudo setquota -u 2909 0 102400 0 100 /
+fa() { # uid size_mb name
+  docker run --rm --runtime runsc --device-write-bps ${bps%%:*}:${bps##*:} --user $1:$1 --cap-drop ALL --security-opt no-new-privileges \
+    -v /var/tmp/l3v-w2:/w $PYIMG python3 -c "
+import os,errno
+f=os.open('/w/$3',os.O_CREAT|os.O_WRONLY,0o640)
+try: os.posix_fallocate(f,0,$2*1024*1024); print('ok')
+except OSError as e: print(errno.errorcode[e.errno])" 2>&1 | tail -1; }
+f0=$(df -B1M --output=avail / | tail -1); r1=$(fa 2909 1024 big-2909); f1=$(df -B1M --output=avail / | tail -1)
+r2=$(fa 2909 10 small-2909)
+r3=$(fa 2908 1024 big-2908); f3=$(df -B1M --output=avail / | tail -1)
+sm=$(docker run --rm --runtime runsc --user 2909:2909 -v /var/tmp/l3v-w2:/w $PYIMG python3 -c "
+import os,errno
+os.makedirs('/w/many',exist_ok=True); n=0
+try:
+  for i in range(300): open('/w/many/%d'%i,'w').close(); n+=1
+  print('ok',n)
+except OSError as e: print(errno.errorcode[e.errno],n)" 2>&1 | tail -1)
+sudo rm -rf /var/tmp/l3v-w2; sudo setquota -u 2909 0 0 0 0 /
+check W2-01b "fallocate 1 GB as a quota-limited uid in gVisor with the app's cap: [$r1], / lost $((f0 - f1)) MB (positive control: 10 MB [$r2]; negative control: an unlimited uid [$r3], / lost $((f1 - f3)) MB)" \
+  sh -c "[ '$r1' = EDQUOT ] && [ $((f0 - f1)) -le 150 ] && [ '$r2' = ok ] && [ '$r3' = ok ] && [ $((f1 - f3)) -ge 900 ]"
+check W2-01c "many small files stop at the file limit [$sm]" sh -c "echo '$sm' | grep -q '^EDQUOT'"
 
 # start order after a reboot: what must hold, read from systemd and Docker (the reboot itself is the orchestrator's)
 da=$(systemctl show docker.service -p After --value)
