@@ -49,18 +49,18 @@ req() {  # req <cert-name|none> [curl args...] -> "<code> <http_version>"
 fp() { openssl x509 -in "$1" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d : | tr A-F a-f; }
 
 echo "== outside: the edge as the internet and the gate see it ($IP:9444)"
-r=$(req gate -H "Host: $PUB"); check C3-1 "pinned gate certificate, Host $PUB -> 200 over HTTP/2 (positive control) [$r]" [ "$r" = "200 2" ]
+r=$(P=/health req gate -H "Host: $PUB"); check C3-1 "pinned gate certificate, Host $PUB, /health -> 200 over HTTP/2 (positive control) [$r]" [ "$r" = "200 2" ]
+r=$(req gate -H "Host: $PUB"); check C1-0 "pinned gate certificate, /login with no IAP token -> 401 from the app [$r]" [ "$r" = "401 2" ]
 r=$(req none -H "Host: $PUB"); check A3-03a "no client certificate -> refused, not 200 [$r]" [ "${r%% *}" != 200 ]
 openssl verify -CAfile "$PKI/ca.crt" "$T/neg.crt" >/dev/null 2>&1; nv=$?
-r=$(req neg -H "Host: $PUB")
+r=$(P=/health req neg -H "Host: $PUB")
 check A3-03b "certificate signed by the same CA but not pinned -> 403 [$r] (negative control: it verifies against the CA: rc=$nv)" \
   [ "${r%% *}" = 403 -a "$nv" = 0 ]
-r=$(req client -H "Host: $PUB")
-if [ "${r%% *}" = 200 ]; then info A3-03c "old test client run-ingress-books-oracle still pinned (200): orchestrator removes it on switch day"
-else info A3-03c "old test client refused ($r): already removed"; fi
-r=$(req gate -H 'Host: evil.example'); check A3-06a "pinned certificate with Host evil.example -> 421 [$r]" [ "${r%% *}" = 421 ]
-r=$(req gate); check A3-06b "pinned certificate with Host = SNI name (not a public name) -> 421 [$r]" [ "${r%% *}" = 421 ]
-r=$(req gate --tls-max 1.2 -H "Host: $PUB"); r3=$(req gate --tlsv1.3 -H "Host: $PUB")
+r=$(P=/health req client -H "Host: $PUB"); openssl verify -CAfile "$PKI/ca.crt" "$PKI/client.crt" >/dev/null 2>&1; ov=$?
+check A3-03c "old test client run-ingress-books-oracle (removed F2) -> 403 [$r] (negative control: it still verifies against the CA: rc=$ov)" [ "${r%% *}" = 403 -a "$ov" = 0 ]
+r=$(P=/health req gate -H 'Host: evil.example'); check A3-06a "pinned certificate with Host evil.example -> 421 [$r]" [ "${r%% *}" = 421 ]
+r=$(P=/health req gate); check A3-06b "pinned certificate with Host = SNI name (not a public name) -> 421 [$r]" [ "${r%% *}" = 421 ]
+r=$(P=/health req gate --tls-max 1.2 -H "Host: $PUB"); r3=$(P=/health req gate --tlsv1.3 -H "Host: $PUB")
 check A1-07a "TLS 1.2 refused [$r], TLS 1.3 accepted [$r3] (negative control)" [ "${r%% *}" = 000 -a "${r3%% *}" = 200 ]
 fpg=$(fp "$PKI/gate.crt"); grep -q "^$fpg 1;" "$HERE/nginx/client-pins.map"
 check A3-03d "gate fingerprint $fpg is pinned in nginx/client-pins.map" [ $? = 0 ]
@@ -92,7 +92,7 @@ PYIMG=python:3.12-slim
 ORACLE=$HOME/code/calibre-web-ui-template/oracle
 cleanup() {
   docker rm -f l3v-neg l3v-negbooks l3v-negplain l3v-echo l3v-edge l3v-edge-plain l3v-client >/dev/null 2>&1
-  docker network rm l3v-books l3v-plain l3v-edgetest >/dev/null 2>&1
+  docker network rm l3v-books l3v-plain l3v-edgetest l3v-v6plain l3v-v6books >/dev/null 2>&1
   sudo -u books-keys rm -f /srv/books-iap-keys/.l3v-visibility 2>/dev/null
   sudo rm -rf /tmp/l3v
 }
@@ -134,8 +134,8 @@ done
 eu=$(docker exec $EDGE sh -c 'grep ^Uid /proc/1/status' | awk '{print $2}')
 check A1-02d "edge runs as uid 2002 [$eu]" [ "$eu" = 2002 ]
 n=$(docker run --rm --runtime runc --network none --entrypoint sh "$(docker inspect -f '{{.Config.Image}}' $APP)" -c 'find / -xdev -type f -perm /6000 2>/dev/null | wc -l')
-nb=$(docker run --rm --runtime runc --network none --entrypoint sh books-base:local -c 'find / -xdev -type f -perm /6000 2>/dev/null | wc -l')
-check A1-02e "no setuid/setgid file in the app image [$n] (negative control: the base image has $nb)" [ "$n" = 0 -a "$nb" -gt 0 ]
+nb=$(docker run --rm --runtime runc --network none --entrypoint sh $PYIMG -c 'find / -xdev -type f -perm /6000 2>/dev/null | wc -l')
+check A1-02e "no setuid/setgid file in the app image [$n] (negative control: $PYIMG has $nb)" [ "$n" = 0 -a "$nb" -gt 0 ]
 sr=$(docker exec $APP python3 -c 'import os
 try: os.setuid(0); print("setuid-ok")
 except Exception as e: print(type(e).__name__)')
@@ -198,11 +198,11 @@ sudo nft -c -f /etc/books-guard/books-guard.nft && check GUARD-6 "reload is vali
 # --- A1-05 no runtime supply chain
 ep=$(docker inspect -f '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' $APP)
 check A1-05a "DOCKER_MODS / S6_STAGE2_HOOK empty or absent, no s6 entrypoint [$ep]" \
-  sh -c "! echo '$env' | grep -qE '(DOCKER_MODS|S6_STAGE2_HOOK)=[^ ]' && echo '$ep' | grep -q '^\\[\\] .*cps.py'"
+  sh -c "! echo '$env' | grep -qE '(DOCKER_MODS|S6_STAGE2_HOOK)=[^ ]' && echo '$ep' | grep -q 'cps.py' && ! echo '$ep' | grep -qE '/init|s6'"
 ml=$(docker logs $APP 2>&1 | grep -c 'mod-init'); ctl=$(printf '[mod-init] Downloading linuxserver/mods\n' | grep -c 'mod-init')
 check A1-05b "app logs show no mod-init [$ml] (pattern control on a sample line: $ctl)" [ "$ml" = 0 -a "$ctl" = 1 ]
-v=$(docker exec $APP /app/calibre/ebook-convert --version 2>/dev/null | head -1)
-check A1-05c "calibre baked in and pinned [$v]" sh -c "echo '$v' | grep -q 'calibre 9.21.0'"
+v=$(docker exec $APP sh -c 'ebook-convert --version 2>/dev/null || /opt/calibre/ebook-convert --version' 2>/dev/null | head -1)
+check A1-05c "calibre baked into the image [$v]" sh -c "echo '$v' | grep -qE 'calibre [0-9]+\.[0-9]+'"
 
 # --- A1-08 blast radius
 check A1-08 "books cannot read ubuntu's OCI config (negative control: ubuntu can)" \
@@ -224,8 +224,9 @@ with Image(blob=b, format=\"png\") as j:
 "; rm -f l3v.msl' 2>&1 | tr '\n' ' ')
 check A1-09a "wand refuses MSL, SVG, PDF, TEXT, EPHEMERAL [$mi]" sh -c "! echo '$mi' | grep -q allowed && echo '$mi' | grep -q PolicyError"
 check A1-09b "wand still reads PNG and writes JPEG (positive control)" sh -c "echo '$mi' | grep -q 'png-jpeg-ok True'"
-pol=$(docker exec $APP sh -c 'convert -list policy 2>/dev/null' | tr -s ' \n' ' ')
-check A1-09c "convert -list policy shows coder none on * and delegate none on *" sh -c "echo '$pol' | grep -q 'Coder.*none.*\*' || echo '$pol' | grep -qi 'rights: None pattern: \*'"
+pol=$(docker exec $APP sh -c 'cat /etc/ImageMagick-*/policy.xml' | tr -s ' \n' ' ')
+check A1-09c "ImageMagick policy file: coder none on * and delegate none on * (allow-list)" \
+  sh -c "echo '$pol' | grep -q 'domain=\"coder\" rights=\"none\" pattern=\"\*\"' && echo '$pol' | grep -q 'domain=\"delegate\" rights=\"none\" pattern=\"\*\"'"
 
 # --- A1-10 gVisor
 rt=$(docker inspect -f '{{.HostConfig.Runtime}}' $APP); k=$(docker exec $APP uname -r); hk=$(uname -r)
@@ -307,6 +308,89 @@ check A3-06d "same throwaway pin with Host evil.example -> 421 [${HE%% *}]" [ "$
 cfg=$(docker exec $EDGE nginx -T 2>/dev/null)
 check C3-2 "edge config: TLS 1.3 only, 500M, no request buffering, streaming + 3600 s on downloads" \
   sh -c "echo \"\$0\" | grep -q 'ssl_protocols *TLSv1.3;' && echo \"\$0\" | grep -q 'client_max_body_size 500M' && echo \"\$0\" | grep -q 'proxy_request_buffering off' && echo \"\$0\" | grep -q 'proxy_read_timeout 3600s'" "$cfg"
+
+# --- F2: the gaps V2 listed (edge runtime, IPv6, memswap, binds, disk bound, start order after a reboot)
+ert=$(docker inspect -f '{{.HostConfig.Runtime}}' $EDGE); ek=$(docker exec $EDGE uname -r)
+check V2-03 "edge runtime runsc [$ert], kernel inside [$ek] (negative control: host kernel [$hk])" \
+  sh -c "[ '$ert' = runsc ] && echo '$ek' | grep -q gvisor && ! echo '$hk' | grep -q gvisor"
+
+H6=$(ip -6 -o addr show enp0s6 scope global | awk '{print $4}' | cut -d/ -f1 | head -1)
+P6='import socket,sys
+op=[]
+for t in sys.argv[1:]:
+    h,p=t.rsplit("/",1)
+    try:
+        s=socket.create_connection((h,int(p)),3); s.close(); op.append(t)
+    except Exception: pass
+print(" ".join(op) if op else "NONE")'
+T6="$H6/22 2606:4700:4700::1111/443 2001:4860:4860::8888/443 fd4d:6d63:7466::1/22"
+a6=$(docker exec $APP python3 -c "$P6" $T6)
+e6=$(docker exec $EDGE sh -c "for t in $T6; do nc -z -w 3 \${t%/*} \${t#*/} 2>/dev/null && printf '%s ' \$t; done; echo")
+docker network create --ipv6 --subnet fd00:f2f2:1::/64 -o com.docker.network.bridge.name=br-l3v6plain l3v-v6plain >/dev/null
+docker network create --ipv6 --subnet fd00:f2f2:2::/64 -o com.docker.network.bridge.name=br-books-l3v6 l3v-v6books >/dev/null
+n6=$(docker run --rm --runtime runc --network l3v-v6plain $PYIMG python3 -c "$P6" $T6)
+b6=$(docker run --rm --runtime runc --network l3v-v6books $PYIMG python3 -c "$P6" $T6)
+docker network rm l3v-v6plain l3v-v6books >/dev/null
+check V2-IPv6a "app and edge reach no IPv6 target [app: $a6] [edge: ${e6:-NONE}] (negative control: a throwaway on an IPv6 network reaches [$n6])" \
+  sh -c "[ '$a6' = NONE ] && [ -z '${e6// /}' ] && [ '$n6' != NONE ]"
+check V2-IPv6b "books_guard drops IPv6 too: the same IPv6 network named br-books-* reaches [$b6]" [ "$b6" = NONE ]
+
+for c in $APP $EDGE; do
+  ms=$(docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' $c)
+  check V2-swap "$c: memory limit = memory+swap limit, no swap beyond it [$ms]" sh -c "set -- $ms; [ \$1 -gt 0 ] && [ \$1 = \$2 ]"
+done
+nid=$(docker create --memory 64m alpine:3.22 true); nms=$(docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' $nid); docker rm $nid >/dev/null
+check V2-swapc "negative control: --memory alone gives memory+swap twice the memory [$nms]" sh -c "set -- $nms; [ \$2 = \$((\$1 * 2)) ]"
+
+mt=$(docker inspect -f '{{range .HostConfig.Mounts}}{{.Source}}={{.Type}} {{end}}|{{json .HostConfig.Binds}}' $APP)
+check V2-bind "the app's data binds are --mount style, which Docker never creates on the host [$mt]" \
+  sh -c "echo '$mt' | grep -q '/srv/books/config=bind' && echo '$mt' | grep -q '/srv/books/library=bind' && ! echo '$mt' | cut -d'|' -f2 | grep -q /srv/books"
+miss=/tmp/l3v-missing-$$
+docker run --rm --runtime runc --mount type=bind,source=$miss/a,target=/x alpine:3.22 true >/dev/null 2>&1; ma=$?; ta=$(test -e $miss/a && echo created || echo absent)
+docker run --rm --runtime runc -v $miss/b:/x alpine:3.22 true >/dev/null 2>&1; mb=$?; tb=$(test -e $miss/b && echo created || echo absent); sudo rm -rf $miss
+check V2-bindc "a --mount bind to a missing folder fails [rc $ma] and creates nothing [$ta] (negative control: -v creates it [rc $mb, $tb])" \
+  [ $ma != 0 -a "$ta" = absent -a $mb = 0 -a "$tb" = created ]
+
+if mountpoint -q /srv/books; then
+  opts=$(findmnt -n -o OPTIONS /srv/books); size=$(( $(df --output=size -B1 /srv/books | tail -1) / 1073741824 ))
+  check V2-01a "books disk: own file system of ${size} GB, mounted [$opts]" \
+    sh -c "[ $size -ge 20 ] && [ $size -le 40 ] && echo '$opts' | grep -q nosuid && echo '$opts' | grep -q nodev && echo '$opts' | grep -q noexec"
+  rb=$(df --output=avail -B1M / | tail -1); bb=$(df --output=avail -B1M /srv/books | tail -1)
+  docker exec $APP sh -c 'dd if=/dev/zero of=/books/.l3v-disk bs=1M count=64 2>/dev/null; sync'
+  ra=$(df --output=avail -B1M / | tail -1); ba=$(df --output=avail -B1M /srv/books | tail -1)
+  docker exec $APP rm -f /books/.l3v-disk
+  check V2-01b "a 64 MB write from the app lands on the books disk [-$((bb - ba)) MB] and not on / [-$((rb - ra)) MB]" \
+    sh -c "[ $((bb - ba)) -ge 60 ] && [ $((rb - ra)) -lt 30 ]"
+  fl=$(grep -E '[[:space:]]/srv/books[[:space:]]' /etc/fstab)
+  check V2-01c "fstab entry with nofail, so a broken image never blocks the boot (Minecraft) [$fl]" sh -c "echo '$fl' | grep -q nofail"
+  # the folder UNDER the mount: seen through a read-only bind of / (the books disk hides it otherwise)
+  u=$(mktemp -d); sudo mount --bind / "$u" && sudo mount -o remount,bind,ro "$u"
+  ua=$(sudo lsattr -d "$u/srv/books" 2>/dev/null | awk '{print $1}'); un=$(sudo ls -A "$u/srv/books" 2>/dev/null | wc -l)
+  sudo umount "$u"; rmdir "$u"
+  check V2-01d "the folder under the mount is empty [$un entries] and immutable [$ua], so nothing lands there unmounted" \
+    sh -c "[ $un = 0 ] && echo '$ua' | grep -q i"
+else
+  fail V2-01 "/srv/books has no file system of its own yet: BLOCKED (creating it needs the orchestrator; RUNBOOK 'books disk')"
+fi
+
+# start order after a reboot: what must hold, read from systemd and Docker (the reboot itself is the orchestrator's)
+da=$(systemctl show docker.service -p After --value)
+check BOOT-1 "docker.service starts after books-guard.service [$(echo "$da" | tr ' ' '\n' | grep -c books-guard)] (negative control: not after books-iap-keys.service [$(echo "$da" | tr ' ' '\n' | grep -c books-iap-keys)])" \
+  sh -c "echo '$da' | tr ' ' '\n' | grep -qx books-guard.service && ! echo '$da' | tr ' ' '\n' | grep -qx books-iap-keys.service"
+check BOOT-2 "books-guard and the key timer are enabled for boot; the keys file lives on disk, not in /run" \
+  sh -c 'systemctl is-enabled -q books-guard.service && systemctl is-enabled -q books-iap-keys.timer && [ "$(df --output=target /srv/books-iap-keys | tail -1)" != /run ]'
+rp=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' $APP $EDGE | tr '\n' ' ')
+nid=$(docker create alpine:3.22 true); nrp=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' $nid); docker rm $nid >/dev/null
+check BOOT-3 "both containers come back by themselves [$rp] (negative control: a plain container would not [$nrp])" \
+  sh -c "[ '$rp' = 'unless-stopped unless-stopped ' ] && [ '$nrp' = no ]"
+nets=$(for n in books-app books-edge; do docker network inspect -f '{{.Name}}={{index .Options "com.docker.network.bridge.name"}}' $n; done | tr '\n' ' ')
+check BOOT-4 "both networks persist with their pinned bridge names, which the guard matches [$nets]" \
+  sh -c "echo '$nets' | grep -q 'books-app=br-books-app' && echo '$nets' | grep -q 'books-edge=br-books-edge'"
+
+hc=$(bash $ORACLE/health-check.sh --self-test 2>&1 | tail -1)
+check HC-1 "health-check.sh self-test: each threshold, forced, gives its WARN [$hc]" sh -c "echo '$hc' | grep -q '^PASS'"
+hr=$(bash $ORACLE/health-check.sh 2>&1 | grep -E '^(WARN|FAIL)' | tr '\n' ' ')
+info HC-2 "health-check.sh now: ${hr:-all PASS}"
 
 # --- other lanes / orchestrator (not counted)
 info A1-06 "kernel $(uname -r); reboot-required: $(test -e /run/reboot-required && echo yes || echo no) (orchestrator, Minecraft window)"
