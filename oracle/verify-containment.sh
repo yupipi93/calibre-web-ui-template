@@ -357,9 +357,11 @@ aio=$(cat "$(cg $APP)/io.max" 2>/dev/null | tr '\n' ' '); eio=$(cat "$(cg $EDGE)
 check V2-01a "the app's cgroup caps writes to the disk [${aio:-none}] (negative control: the edge has no cap [${eio:-none}])" \
   sh -c "echo '$aio' | grep -q 'wbps=26214400' && ! echo '$eio' | grep -q 'wbps=[0-9]'"
 bps=$(docker inspect -f '{{range .HostConfig.BlkioDeviceWriteBps}}{{.Path}}:{{.Rate}}{{end}}' $APP)
-wr() { docker run --rm --runtime runsc $1 -v /var/tmp/l3v-wr:/w $PYIMG sh -c 'dd if=/dev/zero of=/w/f bs=1M count=100 conv=fsync 2>&1 | tail -1' | grep -o '[0-9.]* [MG]B/s'; }
+# each run writes its OWN file: on cgroup v2 a file's writeback stays charged to the cgroup that first
+# dirtied it, so reusing a name would make the control inherit the limited run's cap
+wr() { docker run --rm --runtime runsc $2 -v /var/tmp/l3v-wr:/w $PYIMG sh -c "dd if=/dev/zero of=/w/$1 bs=1M count=100 conv=fsync 2>&1 | tail -1" | grep -o '[0-9.]* [MG]B/s'; }
 sudo install -d -m 0777 /var/tmp/l3v-wr
-wl=$(wr "--device-write-bps ${bps%%:*}:${bps##*:}"); wn=$(wr ""); sudo rm -rf /var/tmp/l3v-wr
+wl=$(wr limited "--device-write-bps ${bps%%:*}:${bps##*:}"); wn=$(wr control ""); sudo rm -rf /var/tmp/l3v-wr
 check V2-01b "a gVisor container with the app's limit [$bps] writes at [$wl] (negative control: without it [$wn])" \
   sh -c "echo '$wl' | awk '{exit !(\$2==\"MB/s\" && \$1 <= 30)}' && echo '$wn' | awk '{exit !(\$2==\"GB/s\" || \$1 > 60)}'"
 gl=$(systemctl show -p ExecMainExitTimestampMonotonic --value books-disk-guard.service); up=$(awk '{printf "%d", $1*1e6}' /proc/uptime)
