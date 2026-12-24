@@ -44,7 +44,7 @@ services:
       HOME: /tmp
       TMPDIR: /tmp
       CALIBRE_CONFIG_DIRECTORY: /tmp/calibre-config
-      TZ: CET
+      TZ: Europe/Madrid
       QTWEBENGINE_CHROMIUM_FLAGS: --no-sandbox  # only because the runtime is gVisor (D13)
       # contract C5
       MT_IAP_AUDIENCE: ${MT_IAP_AUDIENCE:?audience of the gate service}
