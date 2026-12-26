@@ -145,7 +145,10 @@ bin/qpc-books-curate scan --all --run NAME        # read every book (3 boxes, ~1
 bin/qpc-books-curate plan --run NAME              # identify and decide (model + Open Library/Crossref); plan.md
 bin/qpc-books-curate apply --run NAME --limit 50  # verified copy of metadata.db and app.db first, then a batch
 bin/qpc-books-curate undo --run NAME [--book ID]  # put back one book or everything that run changed
-bin/qpc-books-curate dupes                        # list of duplicates, deletes nothing
+bin/qpc-books-curate audit --run NAME            # C2: a model reads each book as a reader would (title, author,
+                                                  #     series, language, cover sheets); audit.json
+bin/qpc-books-curate fix --run NAME               # C2: the audit's doubts with a second source; review.md for the rest
+bin/qpc-books-curate dupes                        # duplicates with advice per group, deletes nothing
 bin/qpc-books-curate test-books ; bin/qpc-books-curate prove-app [--damage]   # the proofs
 ```
 
@@ -159,3 +162,6 @@ bin/qpc-books-curate test-books ; bin/qpc-books-curate prove-app [--damage]   # 
 - **Nightly** (quantumpc cron 03:10 local, before the 03:45 UTC backup): books added or changed since the last run; silent
   when there is nothing. A book a member edited by hand is looked at only for its cover. **Weekly** (Monday 10:00): one
   Telegram message only if books wait for review, with buttons for the clearest proposals.
+- **Second pass (C2, 2026-12-26):** the nightly also audits and fixes the books it read (second stage, same apply,
+  copies and ledger). A full re-measure needs `scan --ids <every id>` (plain `--all` skips books the tool already
+  changed). Measured after the pass: about 4 wrong books in 100 (fresh random samples read one by one).
