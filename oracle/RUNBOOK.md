@@ -165,3 +165,9 @@ bin/qpc-books-curate test-books ; bin/qpc-books-curate prove-app [--damage]   # 
 - **Second pass (C2, 2026-12-26):** the nightly also audits and fixes the books it read (second stage, same apply,
   copies and ledger). A full re-measure needs `scan --ids <every id>` (plain `--all` skips books the tool already
   changed). Measured after the pass: about 4 wrong books in 100 (fresh random samples read one by one).
+- **Third pass (C3, 2026-12-26):** a doubt settled by hand is a **verdict** (`qpc-books-curate verdict --run R --book ID
+  --field title|authors|series|languages|cover (--right | --set VALUE --source A --source B) --reason ...`), kept in
+  `~/.local/state/books-curate/verdicts.json` on quantumpc and honoured while the field keeps the value it was read on.
+  `covers --run R` draws contact sheets of 40 for a look; `sweep` lists books of the kinds the samples found; `judge`
+  asks Opus for advice on the doubts left. An audit reads only books whose pages that run scanned. Measured after the
+  pass: doubts 0; a fresh random 150 read by hand, 0 wrong.
