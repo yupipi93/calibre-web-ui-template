@@ -188,3 +188,21 @@ bin/qpc-books-curate test-books ; bin/qpc-books-curate prove-app [--damage]   # 
   Look-alikes of another edition, translation or volume stay, their titles say which, and `distinct.json` keeps
   them off the duplicates list. The nightly puts a file that is already in the library (same bytes) on the weekly
   question with a Merge button; nothing goes without that yes. Old links to a removed id answer "not found".
+- **Big shelves (C5, 2026-12-26):** eight public shelves of the admin account work as filters (Ciencia y
+  matemáticas, Empresa y crecimiento personal, Ensayo e historia, Fantasía y ciencia ficción, Informática y datos,
+  Novelas, Programación, Tesis y manuales; rules in `config/books-shelves.json` in quantumpc). Every book is on one,
+  a technical book sometimes on two. From quantumpc:
+
+  ```bash
+  bin/qpc-books-curate shelves-check                 # every book on a big shelf, none empty, roles as decided
+  bin/qpc-books-curate shelves-place --book 123 --shelf P   # a person's decision; never moved by the tool again
+  bin/qpc-books-curate shelves-undo --run c5         # the whole first placement back (journal, app.db copy first)
+  bin/qpc-books-curate shelves-roles [--undo]        # members 326 -> 262, MT_DEFAULT_ROLE=262 in .env, restart
+  ```
+
+  Every write to `app.db` makes a verified copy first in `~/books-curate/backups/` here. The nightly puts new books
+  on their shelf; a doubt goes to the weekly list with a "Put it there" button; a book a person moved is left where
+  it is. Members (role 262 since C5) cannot edit, empty or delete a public shelf; their own private shelves need no
+  role. `shelves-roles` refuses until the running image carries mt-books C5 (`cps/mt/shelves.py`): without it a
+  member who sorts a public shelf is refused and loops on redirects. Deploy the image first, then run it.
+  The compose default for `MT_DEFAULT_ROLE` stays 326 on purpose: `shelves-roles` writes 262 in `.env`, after the deploy.
