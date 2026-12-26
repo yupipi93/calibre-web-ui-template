@@ -171,3 +171,20 @@ bin/qpc-books-curate test-books ; bin/qpc-books-curate prove-app [--damage]   # 
   `covers --run R` draws contact sheets of 40 for a look; `sweep` lists books of the kinds the samples found; `judge`
   asks Opus for advice on the doubts left. An audit reads only books whose pages that run scanned. Measured after the
   pass: doubts 0; a fresh random 150 read by hand, 0 wrong.
+- **Duplicates (C4, 2026-12-26):** Sergio allowed removing duplicated entries without asking again. Before any
+  removal: the backup run here, the house check and the vault on quantumpc. Then:
+
+  ```bash
+  bin/qpc-books-curate fulltext --run R --ids 1,2,3      # whole text of every file, in the box (words, shingles, imprint)
+  bin/qpc-books-curate dedupe --decisions FILE [--ids D,...] [--dry-run]   # merge decided pairs
+  bin/qpc-books-curate undo-dedupe --apply dedupe-<time> [--book D]       # put a removed entry back, same id
+  ```
+
+  A merge archives the dropped entry (folder, OPF, meta.json, any replaced file of the kept one) in
+  `~/books-curate/removed/<apply>/` here and in `~/.local/state/books-curate/removed/<apply>/` on quantumpc for 90
+  days, moves its other formats into the kept entry, removes it with calibre's API, and moves members' rows in
+  `app.db` (shelves, downloads, read marks, bookmarks, archive, Kobo) to the kept entry, a union with a journal.
+  Every removal is listed with its reason in `~/.local/state/books-curate/duplicates-removed.md` on quantumpc.
+  Look-alikes of another edition, translation or volume stay, their titles say which, and `distinct.json` keeps
+  them off the duplicates list. The nightly puts a file that is already in the library (same bytes) on the weekly
+  question with a Merge button; nothing goes without that yes. Old links to a removed id answer "not found".
