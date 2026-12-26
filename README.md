@@ -17,6 +17,27 @@
   <img alt="tunnel" src="https://img.shields.io/badge/remote%20access-autossh%20sidecar-d29922">
 </p>
 
+> [!IMPORTANT]
+> **The home stack in this folder is retired (2026-12-26).** The root `docker-compose.yml`
+> (`calibre-web` on `8083` plus the `calibre-autossh` tunnel to `vm-bastion`) no longer runs on
+> quantumpc. It was taken down with `docker compose down` (no `-v`), after the library moved to
+> the Oracle VM on 2026-12-25.
+>
+> **Why:** the home site was public through a tunnel and a Cloud Run ingress with no sign-in. Its
+> data was on the house RAID, which this server exists to protect. The members' library now sits
+> behind Google sign-in (IAP, `domain:multitecua.com`) and a gate on Cloud Run, which talks to the
+> VM over mTLS only ("books fortress", `quantumpc-management-agent/docs/plans/books-fortress/`).
+>
+> **What lives in [`oracle/`](oracle/)** is the live system: the compose project `books` on the
+> Oracle VM. It runs the `mt-books` calibre-web fork in gVisor (`books-calibre-web`) behind
+> `books-edge` (nginx, mTLS on `:9444`). It also holds the books disk guard, the IAP key refresher,
+> the host firewall table, `health-check.sh`, `verify-containment.sh`, and the
+> [RUNBOOK](oracle/RUNBOOK.md). Data is in `/srv/books` on the VM.
+>
+> **Kept on purpose:** the volume `calibre-web-ui-template_config` and the library at home stay as
+> a cold copy. `vm-bastion`, `run-ingress-books` and the rest go on day 14 (2027-01-08), with
+> Sergio's word for the VM. The text below describes the old home stack, for history.
+
 Two services in one compose file:
 
 - **`calibre-web`** — the reading and management UI on `8083`, serving a Calibre library
