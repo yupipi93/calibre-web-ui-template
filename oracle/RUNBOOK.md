@@ -130,3 +130,32 @@ Only the gate's certificate is pinned (`nginx/client-pins.map`; the old test cli
 To rotate: issue the new one with quantumpc's `bin/qpc-books-origin-pki`, add its fingerprint to the map,
 commit, pull here, then `docker compose restart books-edge`. Then roll the gate onto the new secret, and
 remove the old line the same way.
+
+## Catalogue tidy-up: titles, authors, covers (`qpc-books-curate`, books fortress C1, ADR 0133 in quantumpc)
+
+Runs **from quantumpc** (`~/code/quantumpc-management-agent/bin/qpc-books-curate`), reaches this VM over SSH and works in
+`~/books-curate/` here. Books are opened only in a throwaway box made from the app's own image (gVisor, `--network none`,
+uid 2001, read-only root, no capabilities, 1 GB, 1 CPU, library read-only); changes are written by calibre's own library
+API in the same kind of box with the library read-write. The app is never stopped.
+
+```bash
+# on quantumpc
+bin/qpc-books-curate report                       # numbers now: no cover, bad titles, junk authors...
+bin/qpc-books-curate scan --all --run NAME        # read every book (3 boxes, ~13 min for 1,327)
+bin/qpc-books-curate plan --run NAME              # identify and decide (model + Open Library/Crossref); plan.md
+bin/qpc-books-curate apply --run NAME --limit 50  # verified copy of metadata.db and app.db first, then a batch
+bin/qpc-books-curate undo --run NAME [--book ID]  # put back one book or everything that run changed
+bin/qpc-books-curate dupes                        # list of duplicates, deletes nothing
+bin/qpc-books-curate test-books ; bin/qpc-books-curate prove-app [--damage]   # the proofs
+```
+
+- **Copies before every apply:** `~/books-curate/runs/<run>-apply-<time>/{metadata.db,app.db}.before` here and in
+  `~/.local/state/books-curate/runs/<run>/applies/` on quantumpc, with the old covers and `record.json` (old and new
+  values). To go back further than `undo`, stop the app and put `metadata.db.before` back exactly like the `app.db`
+  rollback above (owner `books`, mode 0640).
+- **Schema:** the first write by calibre 9.21 upgraded `metadata.db` from schema 26 to 28 (2026-12-26). The fork reads it
+  (`prove-app`); the copy taken before that first apply is the 26 version.
+- **New covers show at once:** their rows in `app.db`'s `thumbnail` table are expired; the app's 04:00 task regenerates them.
+- **Nightly** (quantumpc cron 03:10 local, before the 03:45 UTC backup): books added or changed since the last run; silent
+  when there is nothing. A book a member edited by hand is looked at only for its cover. **Weekly** (Monday 10:00): one
+  Telegram message only if books wait for review, with buttons for the clearest proposals.
