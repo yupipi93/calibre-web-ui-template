@@ -110,7 +110,7 @@ info MC "mt-minecraft: $mh, started $(docker inspect -f '{{.State.StartedAt}}' m
 
 # --- A1-01 dedicated account
 u=$(docker exec $APP sh -c 'grep ^Uid /proc/1/status' | awk '{print $2}')
-nu=$(docker run --rm --runtime runc --entrypoint sh alpine:3.22 -c 'grep ^Uid /proc/1/status' | awk '{print $2}')
+nu=$(docker run --rm --runtime runc --entrypoint sh alpine:3.25 -c 'grep ^Uid /proc/1/status' | awk '{print $2}')
 check A1-01a "app PID 1 runs as uid 2001 [$u] (negative control: a default container shows $nu)" [ "$u" = 2001 -a "$nu" = 0 ]
 check A1-01b "uid 2001 is the account books [$(getent passwd 2001 | cut -d: -f1,7)]" [ "$(getent passwd 2001 | cut -d: -f1)" = books ]
 sl=$(sudo -l -U books 2>&1); su=$(sudo -l -U ubuntu 2>&1)
@@ -120,8 +120,8 @@ env=$(docker inspect -f '{{join .Config.Env " "}}' $APP)
 check A1-01e "no PUID/PGID in the app's environment" sh -c "! echo '$env' | grep -qE 'PUID|PGID'"
 
 # --- A1-02 capabilities, NNP, read-only root (both containers) and no setuid in the image
-neg=$(docker run --rm --runtime runc --entrypoint sh alpine:3.22 -c 'grep -E "^(CapEff|NoNewPrivs)" /proc/1/status | tr -s "\t" " " | tr "\n" " "; touch /etc/x && echo etc-writable')
-negro=$(docker run --rm --runtime runc --entrypoint sh alpine:3.22 -c "awk '\$2==\"/\" {split(\$4,o,\",\"); print o[1]}' /proc/mounts")
+neg=$(docker run --rm --runtime runc --entrypoint sh alpine:3.25 -c 'grep -E "^(CapEff|NoNewPrivs)" /proc/1/status | tr -s "\t" " " | tr "\n" " "; touch /etc/x && echo etc-writable')
+negro=$(docker run --rm --runtime runc --entrypoint sh alpine:3.25 -c "awk '\$2==\"/\" {split(\$4,o,\",\"); print o[1]}' /proc/mounts")
 for c in $APP $EDGE; do
   s=$(docker exec $c sh -c 'grep -E "^(Uid|CapEff|NoNewPrivs)" /proc/1/status' | tr -s '\t' ' ' | tr '\n' ' ')
   check A1-02a "$c: CapEff 0 and NoNewPrivs 1 [$s] (negative control: default container [$neg])" \
@@ -340,15 +340,15 @@ for c in $APP $EDGE; do
   ms=$(docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' $c)
   check V2-swap "$c: memory limit = memory+swap limit, no swap beyond it [$ms]" sh -c "set -- $ms; [ \$1 -gt 0 ] && [ \$1 = \$2 ]"
 done
-nid=$(docker create --memory 64m alpine:3.22 true); nms=$(docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' $nid); docker rm $nid >/dev/null
+nid=$(docker create --memory 64m alpine:3.25 true); nms=$(docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' $nid); docker rm $nid >/dev/null
 check V2-swapc "negative control: --memory alone gives memory+swap twice the memory [$nms]" sh -c "set -- $nms; [ \$2 = \$((\$1 * 2)) ]"
 
 mt=$(docker inspect -f '{{range .HostConfig.Mounts}}{{.Source}}={{.Type}} {{end}}|{{json .HostConfig.Binds}}' $APP)
 check V2-bind "the app's data binds are --mount style, which Docker never creates on the host [$mt]" \
   sh -c "echo '$mt' | grep -q '/srv/books/config=bind' && echo '$mt' | grep -q '/srv/books/library=bind' && ! echo '$mt' | cut -d'|' -f2 | grep -q /srv/books"
 miss=/tmp/l3v-missing-$$
-docker run --rm --runtime runc --mount type=bind,source=$miss/a,target=/x alpine:3.22 true >/dev/null 2>&1; ma=$?; ta=$(test -e $miss/a && echo created || echo absent)
-docker run --rm --runtime runc -v $miss/b:/x alpine:3.22 true >/dev/null 2>&1; mb=$?; tb=$(test -e $miss/b && echo created || echo absent); sudo rm -rf $miss
+docker run --rm --runtime runc --mount type=bind,source=$miss/a,target=/x alpine:3.25 true >/dev/null 2>&1; ma=$?; ta=$(test -e $miss/a && echo created || echo absent)
+docker run --rm --runtime runc -v $miss/b:/x alpine:3.25 true >/dev/null 2>&1; mb=$?; tb=$(test -e $miss/b && echo created || echo absent); sudo rm -rf $miss
 check V2-bindc "a --mount bind to a missing folder fails [rc $ma] and creates nothing [$ta] (negative control: -v creates it [rc $mb, $tb])" \
   [ $ma != 0 -a "$ta" = absent -a $mb = 0 -a "$tb" = created ]
 
@@ -419,7 +419,7 @@ check BOOT-1 "docker.service starts after books-guard.service [$(echo "$da" | tr
 check BOOT-2 "books-guard, the key timer and the disk guard are enabled for boot; the keys file lives on disk, not in /run" \
   sh -c 'systemctl is-enabled -q books-guard.service && systemctl is-enabled -q books-iap-keys.timer && systemctl is-enabled -q books-disk-guard.timer && [ "$(df --output=target /srv/books-iap-keys | tail -1)" != /run ]'
 rp=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' $APP $EDGE | tr '\n' ' ')
-nid=$(docker create alpine:3.22 true); nrp=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' $nid); docker rm $nid >/dev/null
+nid=$(docker create alpine:3.25 true); nrp=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' $nid); docker rm $nid >/dev/null
 check BOOT-3 "both containers come back by themselves [$rp] (negative control: a plain container would not [$nrp])" \
   sh -c "[ '$rp' = 'unless-stopped unless-stopped ' ] && [ '$nrp' = no ]"
 nets=$(for n in books-app books-edge; do docker network inspect -f '{{.Name}}={{index .Options "com.docker.network.bridge.name"}}' $n; done | tr '\n' ' ')
