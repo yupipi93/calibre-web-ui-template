@@ -96,7 +96,9 @@ services:
 
   books-edge:
     <<: *hardening
-    image: nginx:1.30.7-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3
+    # nginx stable + apk upgrade, built on the VM (edge/Dockerfile). Was nginx:1.30.7-alpine@sha256:caf4e1e0...
+    build: ./edge
+    image: books-edge:1.30.9-qpc1
     container_name: books-edge
     # gVisor too (F2, V2-03): the edge parses TLS and HTTP/2 from the internet before any login.
     # Measured 2026-12-24: /login +3 ms, downloads 78 -> 30 MiB/s with 1 CPU (17 with 0.5).

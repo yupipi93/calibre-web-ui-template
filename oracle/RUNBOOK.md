@@ -37,7 +37,7 @@ Both have `restart: unless-stopped`: after a reboot they come back by themselves
 4. `docker compose config -q && docker compose up -d calibre-web`, then wait for `healthy`.
 5. From quantumpc, run `verify-containment.sh`. It must exit 0, except for items already open before the update.
 
-The edge image is pinned by digest in `docker-compose.yml`. Change it there, commit, pull on the VM, then `docker compose up -d books-edge`.
+The edge image is built on the VM from `edge/Dockerfile` (stock nginx stable pinned by digest, plus `apk upgrade`). To refresh it: bump the base there and the `image:` tag in `docker-compose.yml`, commit, pull on the VM, then `docker compose build --pull books-edge && docker compose up -d books-edge`. Rollback: put the previous tag back in `docker-compose.yml` (old images stay on the VM until removed) and `docker compose up -d books-edge`.
 
 ## Roll back
 
