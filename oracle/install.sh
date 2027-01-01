@@ -78,10 +78,10 @@ id -nG ubuntu | tr ' ' '\n' | grep -qx books || { sudo usermod -aG books ubuntu;
 envval() { sed -n "s/^$1=//p" "$HERE/.env" 2>/dev/null | tail -1; }
 DEVICE=""
 if [ -n "$(envval BOOKS_DEVICE_IMAGE)" ]; then
-  DEVICE_UID=$(envval BOOKS_DEVICE_UID); DEVICE_UID=${DEVICE_UID:-2003}
+  DEVICE_UID=$(envval BOOKS_DEVICE_UID); DEVICE_UID=${DEVICE_UID:-2004}
   owner=$(getent passwd "$DEVICE_UID" | cut -d: -f1) || true   # nobody has it: getent exits 2
   if [ -n "$owner" ] && [ "$owner" != books-device ]; then
-    say "FAIL uid $DEVICE_UID for books-device is the account $owner: set a free one as BOOKS_DEVICE_UID in .env (2004)"; exit 1; fi
+    say "FAIL uid $DEVICE_UID for books-device is the account $owner: set a free one as BOOKS_DEVICE_UID in .env"; exit 1; fi
   account books-device "$DEVICE_UID"; DEVICE=books-device
 fi
 for n in books books-edge books-keys $DEVICE; do

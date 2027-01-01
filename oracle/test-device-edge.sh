@@ -86,6 +86,10 @@ verify() { # verify <outside|inside>
 K=koreader.multitecua.com B=books.multitecua.com
 
 echo "== 1. as committed: no device image, empty list"
+uids=$(sed -n 's/^APP_UID=//p' install.sh | sed 's/[A-Z]*_UID=//g')
+uid=$(env -u BOOKS_DEVICE_UID BOOKS_APP_IMAGE=x MT_IAP_AUDIENCE=x BOOKS_DEVICE_IMAGE=x docker compose --env-file /dev/null config 2>/dev/null | sed -n '/^  books-device:/,/^  [a-z]/s/^    user: "\{0,1\}\([0-9]*\):.*/\1/p')
+check "the device service's own uid ($uid) is none of the stack's accounts ($uids)" sh -c "[ -n '$uid' ] && ! echo ' $uids ' | grep -q ' $uid '"
+check "  and install.sh gives the account the same number" grep -q "DEVICE_UID:-$uid}" install.sh
 check "device-pins.map is committed empty" sh -c '! grep -v "^#" nginx/device-pins.map | grep -q .'
 envfile; dc up -d --no-build || die "compose up without the device service"
 healthy books-edge || { docker logs --tail 5 books-edge; die "edge"; }

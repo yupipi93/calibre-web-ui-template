@@ -142,7 +142,7 @@ off:** the app now mounts `/srv/books/outbox`, and without the folder it refuses
 
 **Switch on**
 1. Build on the VM from mt-books: `docker build -t books-device:<commit> device/`, and put its image ID in `.env` as
-   `BOOKS_DEVICE_IMAGE=sha256:...`. Set `BOOKS_DEVICE_UID` to a free uid: 2003 is `books-keys`, and `./install.sh` refuses it.
+   `BOOKS_DEVICE_IMAGE=sha256:...`. It runs as uid 2004; `./install.sh` refuses that if another account has it.
 2. `MT_KOREADER=1` in `.env`, then `./install.sh && docker compose config -q && docker compose up -d`.
 3. Only then the certificate: its fingerprint in `nginx/device-pins.map` (**never** in `client-pins.map`, which opens the
    website), commit, pull here, `docker compose restart books-edge`.
@@ -157,6 +157,10 @@ off:** the app now mounts `/srv/books/outbox`, and without the folder it refuses
 | No pass is valid | take `MT_KOREADER` out of `.env`, `docker compose up -d calibre-web` | when the app writes its snapshot |
 
 To take it out for good, remove the three lines from `.env`, then `docker compose up -d`.
+
+With `MT_KOREADER` out, the app also deletes its copies. On again, every book has a new address, so each e-reader lists its
+books once more and says they are duplicates: "Do nothing" is the right answer, and no file is lost. For a short stop use
+the first or the second way, which keep the addresses.
 
 **Revoke one pass:** on the website, the member their own, an admin anybody's. It holds from the e-reader's next request.
 If the app is down and it cannot wait, `docker compose stop books-device`.

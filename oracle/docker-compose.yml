@@ -153,7 +153,7 @@ services:
     # never give runsc --file-access-mounts=exclusive: measured 2027-01-01, the service then goes on reading the old
     # snapshot and a revoked pass keeps working; with the default (shared) it stops on the next request
     # group 2001 only to read the outbox (0750 books:books)
-    user: "${BOOKS_DEVICE_UID:-2003}:2001"
+    user: "${BOOKS_DEVICE_UID:-2004}:2001"
     environment:
       GOMEMLIMIT: 48MiB
     volumes:
