@@ -42,10 +42,11 @@ envfile() { printf '%s\n' BOOKS_APP_IMAGE="$PY" MT_IAP_AUDIENCE=rig BOOKS_DATA="
   BOOKS_EDGE_CERTS="$W/certs" BOOKS_APP_RUNTIME="$RT" BOOKS_EDGE_RUNTIME="$RT" BOOKS_DEVICE_RUNTIME="$RT" "$@" >"$W/oracle/.env"; }
 # the stand-in says what it received, so a header that leaks is seen
 cat >"$W/data/config/echo.py" <<'P'
-import http.server, json, sys
+import http.server, json, sys, time
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def do_GET(self):
+        if self.headers.get("Range") == "bytes=7777-": time.sleep(4)   # holds a place at the edge
         b = b"ok" if self.path == "/health" else json.dumps({"path": self.path, "h": {k.lower(): v for k, v in self.headers.items()}}).encode()
         self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def log_message(self, *a): pass
@@ -117,7 +118,14 @@ for _ in $(seq 20); do [ "$(get device $K /opds "${H[@]}")" = 200 ] && break; sl
 r=$(names); check "the service gets these headers and no other [$r]" [ "$r" = "$K authorization if-range range x-device-client-ip" ]
 mv "$N/device-headers.inc" "$W/h"; echo 'proxy_http_version 1.1;' >"$N/device-headers.inc"; load
 get device $K /opds "${H[@]}" >/dev/null; r=$(names); check "control: without device-headers.inc they leak [$r]" sh -c "echo '$r' | grep -q 'cookie' && echo '$r' | grep -q jwt"
-cp "$W/h" "$N/device-headers.inc"; docker rm -f books-rig-echo >/dev/null; docker start books-device >/dev/null; load; healthy books-device
+cp "$W/h" "$N/device-headers.inc"
+# out of places is 429, "come back", which the gate passes on; 503 would read as "the snapshot is stale" (attacker E2, F10)
+sed -i 's/limit_conn device_conn 64;/limit_conn device_conn 1;/' "$N/device-edge.conf"; edge
+a=$(get device $K /opds "${H[@]}"); (W2=$W/held; curl -s -o "$W2" --max-time 15 --cacert "$W/pki/ca.crt" --resolve "$SNI:$PORT:127.0.0.1" --cert "$W/pki/device.crt" \
+  --key "$W/pki/device.key" -H "Host: $K" -H 'Range: bytes=7777-' "https://$SNI:$PORT/opds") & sleep 1.5; r="$a $(get device $K /opds "${H[@]}")"; wait $!
+check "the edge out of places answers 429 (control: with a place free, 200) [$r]" [ "$r" = "200 429" ]
+cp nginx/device-edge.conf "$N/"; edge
+docker rm -f books-rig-echo >/dev/null; docker start books-device >/dev/null; load; healthy books-device
 
 echo "== 4. each defence removed: the verifier must fail, on the check that guards it"
 broken() { # broken <name> <part> <check that must fail>

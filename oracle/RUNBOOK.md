@@ -144,7 +144,7 @@ off:** the app now mounts `/srv/books/outbox`, and without the folder it refuses
 1. Build on the VM from mt-books: `docker build -t books-device:<commit> device/`, and put its image ID in `.env` as
    `BOOKS_DEVICE_IMAGE=sha256:...`. It runs as uid 2004; `./install.sh` refuses that if another account has it.
 2. `MT_KOREADER=1` in `.env`, then `./install.sh && docker compose config -q && docker compose up -d`.
-3. Only then the certificate: its fingerprint in `nginx/device-pins.map` (**never** in `client-pins.map`, which opens the
+3. Only then, and only after the client address is measured (mt-books-gate RUNBOOK 5.1, step 8), the certificate: its fingerprint in `nginx/device-pins.map` (**never** in `client-pins.map`, which opens the
    website), commit, pull here, `docker compose restart books-edge`.
 4. From quantumpc: `verify-containment.sh`. With `device.crt` and `device.key` in its PKI folder it runs `verify-device.sh` too.
 
