@@ -5,7 +5,7 @@
 #   ./health-check.sh              the checks
 #   ./health-check.sh --self-test  proves each WARN fires: reruns with every threshold forced to trip
 #
-# Thresholds (env): BOOKS_HC_WARN_GB (default WARN_DATA_GB of /etc/books-disk-guard.conf, 22), BOOKS_HC_ROOT_GB=20 (free on /),
+# Thresholds (env): BOOKS_HC_WARN_GB (default WARN_DATA_GB of /etc/books-disk-guard.conf, 24), BOOKS_HC_ROOT_GB=20 (free on /),
 #                   BOOKS_HC_KEYS_DAYS=3 (age of Google's IAP keys file)
 set -uo pipefail
 WARN_GB_ENV=${BOOKS_HC_WARN_GB:-}; ROOT_GB=${BOOKS_HC_ROOT_GB:-20}; KEYS_DAYS=${BOOKS_HC_KEYS_DAYS:-3}
@@ -31,7 +31,7 @@ fi
 GUARD=/usr/local/sbin/books-disk-guard GCONF=/etc/books-disk-guard.conf QUOTA=/usr/local/sbin/books-quota
 if [ -x "$GUARD" ] && [ -r "$GCONF" ]; then
   # shellcheck disable=SC1090
-  warn_gb=${WARN_GB_ENV:-$(. "$GCONF"; echo "${WARN_DATA_GB:-22}")}
+  warn_gb=${WARN_GB_ENV:-$(. "$GCONF"; echo "${WARN_DATA_GB:-24}")}
   # shellcheck disable=SC1090
   marker=$(. "$GCONF"; echo "$STATE_DIR/STOPPED")
   data_b=$(du -sx --block-size=1 "$DATA" 2>/dev/null | cut -f1)
@@ -84,4 +84,15 @@ for c in books-calibre-web books-edge; do
     *)               fail "$c is ${s%% *}" ;;
   esac
 done
+
+# 5. e-readers: optional. Unhealthy = it answers nobody (usually a snapshot older than 30 minutes: look at the app)
+if grep -qs '^BOOKS_DEVICE_IMAGE=.' "$(dirname "$0")/.env"; then
+  s=$(docker container inspect -f '{{.State.Health.Status}} {{.HostConfig.Runtime}}' books-device 2>/dev/null)
+  case "$s" in
+    "healthy runsc") pass "books-device healthy in gVisor" ;;
+    healthy*)        warn "books-device healthy but on runtime ${s#* } (not gVisor)" ;;
+    "")              warn "books-device is configured but does not exist: docker compose up -d" ;;
+    *)               warn "books-device is ${s%% *}: e-readers cannot sync; docker logs --tail 20 books-device, and the app's snapshot in /srv/books/outbox" ;;
+  esac
+else pass "no device service configured (e-readers off)"; fi
 exit $rc

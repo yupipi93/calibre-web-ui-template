@@ -1,0 +1,5 @@
+# SHA-1 fingerprints ($ssl_client_fingerprint) of the client certificates accepted on koreader.multitecua.com, and only
+# there. EMPTY = no e-reader gets in, and the website does not notice: this is also the switch-off (RUNBOOK, "E-readers").
+# NEVER put the device gate's certificate in client-pins.map: that list opens the website's host (S2).
+# Generate: openssl x509 -in <cert> -noout -fingerprint -sha1 | cut -d= -f2 | tr -d : | tr A-F a-f
+# One line each:  <fingerprint> 1;

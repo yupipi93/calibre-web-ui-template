@@ -70,6 +70,17 @@ if timeout 4 bash -c "</dev/tcp/$IP/9444" 2>/dev/null; then
   info A1-07b "9444 reachable from quantumpc: the NSG /32 for the gate's NAT IP is L5's item (A1-07, A3-11)"
 else info A1-07b "9444 filtered from quantumpc"; fi
 
+# --- the e-reader door: the website's certificate must be 403 there, always; the rest once the device certificate exists
+r=$(P=/opds req gate -H 'Host: koreader.multitecua.com')
+check DEV-0 "website certificate, Host koreader.multitecua.com -> 403 [$r] (negative control: C3-1, the same certificate on its own host)" [ "${r%% *}" = 403 ]
+DEVICE_ON=0; [ -s "$PKI/device.crt" ] && grep -q "^$(fp "$PKI/device.crt") 1;" "$HERE/nginx/device-pins.map" && DEVICE_ON=1
+device_part() { # device_part <outside|inside> <command...>: adds its PASS and FAIL lines to ours
+  local p=$1 rc; shift; "$@" >"$T/device.$p" 2>&1; rc=$?; cat "$T/device.$p"
+  PASSES=$((PASSES + $(grep -c '^PASS' "$T/device.$p"))); FAILS=$((FAILS + $(grep -c '^FAIL' "$T/device.$p")))
+  tail -1 "$T/device.$p" | grep -q "^DEVICE ($p):" || fail DEV "verify-device.sh $p did not run to the end (rc $rc)"; }
+if [ "$DEVICE_ON" = 1 ]; then device_part outside env BOOKS_PKI="$PKI" BOOKS_EDGE_IP="$IP" BOOKS_PUBLIC_HOST="$PUB" "$HERE/verify-device.sh" outside
+else info DEV "no device certificate in nginx/device-pins.map: nobody gets in on koreader.multitecua.com, its other tests are skipped"; fi
+
 if [ "$OUTSIDE_ONLY" = 1 ]; then
   echo; echo "RESULT: $PASSES passed, $FAILS failed (outside only)"; [ "$FAILS" = 0 ]; exit; fi
 
@@ -440,6 +451,9 @@ cat "$T/remote.out"
 rp=$(grep -c '^PASS' "$T/remote.out"); rf=$(grep -c '^FAIL' "$T/remote.out")
 [ "$rp" -gt 20 ] || { echo "FAIL  REMOTE  the VM part did not run to the end ($rp passes)"; rf=$((rf + 1)); }
 PASSES=$((PASSES + rp)); FAILS=$((FAILS + rf))
+if [ "$DEVICE_ON" = 1 ] || "$SSH" 'docker container inspect books-device >/dev/null 2>&1'; then
+  echo "== inside: the device service"; inside_vm() { "$SSH" 'bash -s inside' <"$HERE/verify-device.sh"; }; device_part inside inside_vm
+fi
 echo
 echo "RESULT: $PASSES passed, $FAILS failed"
 [ "$FAILS" = 0 ]

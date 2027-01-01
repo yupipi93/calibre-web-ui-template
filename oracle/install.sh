@@ -6,6 +6,7 @@
 #   ./install.sh --migrate-from ~/books       also MOVE library/, config/ (same disk, `mv`) and certs/
 #                                             into /srv (refuses while books-calibre-web runs)
 #   ./install.sh --no-gvisor                  skip gVisor (compose then needs BOOKS_APP_RUNTIME=runc)
+#   (the account of the device service is made only if .env has BOOKS_DEVICE_IMAGE)
 #   ./install.sh --uninstall                  remove units, table, key timer, disk guard, scripts. KEEPS data,
 #                                             accounts, runsc and daemon.json (see below)
 #
@@ -27,7 +28,7 @@ while [ $# -gt 0 ]; do
     --migrate-from) MIGRATE=$(cd "$2" && pwd); shift 2 ;;
     --no-gvisor) GVISOR=0; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
-    *) sed -n '2,16p' "$0"; exit 2 ;;
+    *) sed -n '2,17p' "$0"; exit 2 ;;
   esac
 done
 say() { printf '%s\n' "$*"; }
@@ -73,7 +74,17 @@ if [ "$UNINSTALL" = 1 ]; then uninstall; exit 0; fi
 # --- 1. accounts (D12). ubuntu reads the data through group books (backup), never writes it.
 account books "$APP_UID"; account books-edge "$EDGE_UID"; account books-keys "$KEYS_UID"
 id -nG ubuntu | tr ' ' '\n' | grep -qx books || { sudo usermod -aG books ubuntu; changed "ubuntu joined group books"; }
-for n in books books-edge books-keys; do
+# the device service (KC8) is optional. Its uid must be nobody else's: 2003 is books-keys here.
+envval() { sed -n "s/^$1=//p" "$HERE/.env" 2>/dev/null | tail -1; }
+DEVICE=""
+if [ -n "$(envval BOOKS_DEVICE_IMAGE)" ]; then
+  DEVICE_UID=$(envval BOOKS_DEVICE_UID); DEVICE_UID=${DEVICE_UID:-2003}
+  owner=$(getent passwd "$DEVICE_UID" | cut -d: -f1) || true   # nobody has it: getent exits 2
+  if [ -n "$owner" ] && [ "$owner" != books-device ]; then
+    say "FAIL uid $DEVICE_UID for books-device is the account $owner: set a free one as BOOKS_DEVICE_UID in .env (2004)"; exit 1; fi
+  account books-device "$DEVICE_UID"; DEVICE=books-device
+fi
+for n in books books-edge books-keys $DEVICE; do
   if id -nG "$n" | tr ' ' '\n' | grep -qx -E 'sudo|docker|adm'; then say "FAIL $n is in a privileged group"; exit 1; fi
 done
 
@@ -101,6 +112,9 @@ fi
 #        0640: the app (owner) writes, ubuntu (group) reads for the backup, nobody else anything.
 sudo install -d -m 0750 -o books -g books "$DATA"
 for d in config library; do sudo install -d -m 2750 -o books -g books "$DATA/$d"; done
+# KC1: written by the app, read by the device service; always there, because the app mounts it
+sudo test -d "$DATA/outbox" || changed "$DATA/outbox created"
+sudo install -d -m 0750 -o books -g books "$DATA/outbox"
 n=$(sudo find "$DATA" \( ! -user books -o ! -group books \) -print | wc -l)
 [ "$n" = 0 ] || { sudo chown -R books:books "$DATA"; changed "chown books:books on $n paths"; }
 n=$(sudo find "$DATA/config" "$DATA/library" -type d \( ! -perm -2750 -o -perm /0027 \) -print | wc -l)

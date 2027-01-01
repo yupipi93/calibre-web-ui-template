@@ -4,6 +4,7 @@
 # the proof is ./verify-containment.sh.
 #
 #   gate (Cloud Run, IAP) -> VM :9444 books-edge (mTLS, pinned client certs) -> calibre-web :8083
+#   device gate (Cloud Run) -> the same edge, other host, other pin list -> books-device :8084 (optional, see it below)
 #
 # calibre-web lives ONLY on books-app: internal + isolated (no route anywhere, no host address
 # on the bridge), under gVisor, uid 2001, no capabilities, read-only root. books-edge is the
@@ -56,6 +57,9 @@ services:
       MT_LIBRARY_DIR: /books/
       MT_SESSION_KEY_FILE: /run/secrets/mt-session-key
       MT_ENCRYPTION_KEY_FILE: /run/secrets/mt-encryption-key
+      # e-readers (KC1, KC9): empty = off, its pages are 404 and the snapshot lets nobody in
+      MT_KOREADER: ${MT_KOREADER:-}
+      MT_OUTBOX_DIR: /outbox
     tmpfs:
       - /tmp:size=512m,mode=1777
     shm_size: 256m
@@ -65,6 +69,7 @@ services:
     volumes:
       - {type: bind, source: "${BOOKS_DATA:-/srv/books}/config", target: /config, bind: {create_host_path: false}}
       - {type: bind, source: "${BOOKS_DATA:-/srv/books}/library", target: /books, bind: {create_host_path: false}}
+      - {type: bind, source: "${BOOKS_DATA:-/srv/books}/outbox", target: /outbox, bind: {create_host_path: false}}  # ./install.sh makes it
       - {type: bind, source: "${BOOKS_IAP_KEYS:-/srv/books-iap-keys}", target: /run/iap-keys, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${BOOKS_SECRETS:-/srv/books-secrets}", target: /run/secrets, read_only: true, bind: {create_host_path: false}}
     networks:
@@ -114,9 +119,14 @@ services:
       - "9444:9444"
     volumes:
       - ./nginx/books-edge.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/device-edge.conf:/etc/nginx/conf.d/device.conf:ro
       - ./nginx:/etc/nginx/books:ro
       - {type: bind, source: "${BOOKS_EDGE_CERTS:-/srv/books-edge/certs}", target: /etc/nginx/books-certs, read_only: true, bind: {create_host_path: false}}
-    networks: [books-edge, books-app]
+    networks:
+      books-edge:
+      books-app:
+      books-device:
+        ipv4_address: 10.89.45.2
     depends_on: [calibre-web]
     mem_limit: 128m
     memswap_limit: 128m
@@ -128,6 +138,41 @@ services:
       timeout: 5s
       retries: 3
 
+  # The feed KOReader syncs from (issue 1 of mt-books, S6; KC8): mt-books' device/, one static program on an empty image.
+  # Optional: with no BOOKS_DEVICE_IMAGE in .env there are 0 of it and everything else starts the same (its host then
+  # answers 502, or 403 while device-pins.map is empty). It sees the outbox read-only and the edge, nothing else: no
+  # network in common with the app, no secret, no library, no way out.
+  books-device:
+    <<: *hardening
+    image: ${BOOKS_DEVICE_IMAGE:-books-device:not-installed}
+    pull_policy: never
+    container_name: books-device
+    deploy:
+      replicas: 0${BOOKS_DEVICE_IMAGE:+1}   # "0" without an image, "01" = 1 with one
+    runtime: ${BOOKS_DEVICE_RUNTIME:-runsc}
+    # never give runsc --file-access-mounts=exclusive: measured 2027-01-01, the service then goes on reading the old
+    # snapshot and a revoked pass keeps working; with the default (shared) it stops on the next request
+    # group 2001 only to read the outbox (0750 books:books)
+    user: "${BOOKS_DEVICE_UID:-2003}:2001"
+    environment:
+      GOMEMLIMIT: 48MiB
+    volumes:
+      - {type: bind, source: "${BOOKS_DATA:-/srv/books}/outbox", target: /outbox, read_only: true, bind: {create_host_path: false}}
+    networks:
+      books-device:
+        ipv4_address: 10.89.45.10
+    mem_limit: 128m
+    memswap_limit: 128m
+    cpus: 0.5
+    pids_limit: 128
+    healthcheck:
+      # 401 without a pass = alive and the snapshot is usable; a stale snapshot shows here as unhealthy
+      test: ["CMD", "/books-device", "probe"]
+      interval: 60s
+      timeout: 6s
+      retries: 3
+      start_period: 15s
+
 networks:
   books-app:
     name: books-app
@@ -137,6 +182,15 @@ networks:
         - subnet: 10.89.44.0/28
     driver_opts:
       com.docker.network.bridge.name: br-books-app
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  books-device:
+    name: books-device
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.89.45.0/28
+    driver_opts:
+      com.docker.network.bridge.name: br-books-device
       com.docker.network.bridge.gateway_mode_ipv4: isolated
   books-edge:
     name: books-edge

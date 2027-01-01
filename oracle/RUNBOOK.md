@@ -86,7 +86,7 @@ bound it:
 - **Slowed down:** compose caps the app's writes to `/dev/sda` at 25 MB/s (`blkio_config`). It does not
   stop `fallocate` (W2-01); the quota does.
 - **Watched and stopped:** `books-disk-guard.timer` (every minute) sends one warning when `/srv/books`
-  passes 22 GB, and stops **only** `books-calibre-web` past 28 GB, or with under 15 GB free on `/` and
+  passes 24 GB, and stops **only** `books-calibre-web` past 28 GB, or with under 15 GB free on `/` and
   more than 1 GB growth in the hour. Marker `/var/lib/books-disk-guard/STOPPED`, one message, deletes
   nothing.
 
@@ -126,10 +126,49 @@ the VM's boot volume has to grow first; that is an OCI change for Sergio, not th
 
 ## Client certificates
 
-Only the gate's certificate is pinned (`nginx/client-pins.map`; the old test client was removed on 2026-12-24).
+Only the gate's certificate is pinned for the website (`nginx/client-pins.map`; the old test client was removed on 2026-12-24).
 To rotate: issue the new one with quantumpc's `bin/qpc-books-origin-pki`, add its fingerprint to the map,
 commit, pull here, then `docker compose restart books-edge`. Then roll the gate onto the new secret, and
 remove the old line the same way.
+
+## E-readers (koreader.multitecua.com, issue 1 of mt-books)
+
+A second door of the same edge, with its own certificate list, in front of `books-device`, which sees only
+`/srv/books/outbox`. **Off unless all four are there:** `MT_KOREADER=1` and `BOOKS_DEVICE_IMAGE` in `.env`, the device
+gate's fingerprint in `nginx/device-pins.map`, and the public gate itself.
+
+**After pulling this version for the first time, run `./install.sh` before `docker compose up -d`, also with the feature
+off:** the app now mounts `/srv/books/outbox`, and without the folder it refuses to start.
+
+**Switch on**
+1. Build on the VM from mt-books: `docker build -t books-device:<commit> device/`, and put its image ID in `.env` as
+   `BOOKS_DEVICE_IMAGE=sha256:...`. Set `BOOKS_DEVICE_UID` to a free uid: 2003 is `books-keys`, and `./install.sh` refuses it.
+2. `MT_KOREADER=1` in `.env`, then `./install.sh && docker compose config -q && docker compose up -d`.
+3. Only then the certificate: its fingerprint in `nginx/device-pins.map` (**never** in `client-pins.map`, which opens the
+   website), commit, pull here, `docker compose restart books-edge`.
+4. From quantumpc: `verify-containment.sh`. With `device.crt` and `device.key` in its PKI folder it runs `verify-device.sh` too.
+
+**Switch off**, fastest first. Each one is enough, and the website does not notice:
+
+| What | How | Takes effect |
+|---|---|---|
+| Nobody gets in | empty `nginx/device-pins.map`, `docker compose restart books-edge` (also restarts the website's door, seconds) | at once |
+| The service goes | `docker compose stop books-device` | at once |
+| No pass is valid | take `MT_KOREADER` out of `.env`, `docker compose up -d calibre-web` | when the app writes its snapshot |
+
+To take it out for good, remove the three lines from `.env`, then `docker compose up -d`.
+
+**Revoke one pass:** on the website, the member their own, an admin anybody's. It holds from the e-reader's next request.
+If the app is down and it cannot wait, `docker compose stop books-device`.
+
+**Rotate the certificate:** issue the new one, add its fingerprint as a second line, commit, pull, restart the edge, roll the
+device gate onto the new secret, then remove the old line the same way. A leaked key: remove its line first.
+
+**It answers nobody** (`books-device` unhealthy, 503): the snapshot is missing, broken or over 30 minutes old, so the
+app is not writing it. `docker logs --tail 20 books-device` says which; `sudo ls -la /srv/books/outbox`; then look at the app.
+
+`/srv/books/outbox` holds copies (2 GB at most) and can be rebuilt by the app, so it is not in the backup.
+To try a change of this door without the VM: `./test-device-edge.sh <books-device image>` on quantumpc.
 
 ## Catalogue tidy-up: titles, authors, covers (`qpc-books-curate`, books fortress C1, ADR 0133 in quantumpc)
 
