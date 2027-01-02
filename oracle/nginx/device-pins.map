@@ -3,3 +3,4 @@
 # NEVER put the device gate's certificate in client-pins.map: that list opens the website's host (S2).
 # Generate: openssl x509 -in <cert> -noout -fingerprint -sha1 | cut -d= -f2 | tr -d : | tr A-F a-f
 # One line each:  <fingerprint> 1;
+4ab825c43825414acb9395584f496ff049fbe218 1;   # CN=mt-koreader-gate, issued 2027-01-01, ends 2029-04-05 (D31)
